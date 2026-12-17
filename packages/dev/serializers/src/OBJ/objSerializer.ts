@@ -1,9 +1,9 @@
-import type { Nullable } from "core/types";
+import { type Nullable } from "core/types";
 import { Matrix } from "core/Maths/math.vector";
 import { Tools } from "core/Misc/tools";
-import type { StandardMaterial } from "core/Materials/standardMaterial";
-import type { Geometry } from "core/Meshes/geometry";
-import type { Mesh } from "core/Meshes/mesh";
+import { type StandardMaterial } from "core/Materials/standardMaterial";
+import { type Geometry } from "core/Meshes/geometry";
+import { type Mesh } from "core/Meshes/mesh";
 import { Material } from "core/Materials/material";
 
 /**
@@ -142,13 +142,14 @@ export class OBJExport {
     /**
      * Exports the material(s) of a mesh in .MTL file format (text)
      * @param mesh defines the mesh to extract the material from
+     * @param materialName defines the name of the material in the output (default is 'mat1')
      * @returns the mtl content
      */
     //TODO: Export the materials of mesh array
-    public static MTL(mesh: Mesh): string {
+    public static MTL(mesh: Mesh, materialName: string = "mat1"): string {
         const output = [];
         const m = <StandardMaterial>mesh.material;
-        output.push("newmtl mat1");
+        output.push("newmtl " + materialName);
         output.push("  Ns " + m.specularPower.toFixed(4));
         output.push("  Ni 1.5000");
         output.push("  d " + m.alpha.toFixed(4));

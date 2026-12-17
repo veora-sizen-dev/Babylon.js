@@ -1,3 +1,4 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Matrix, Plane, Quaternion, Vector2, Vector3, Vector4, Viewport } from "core/Maths";
 import { BabylonMathVectorGetAngleBetweenVectorsOnPlaneTestCases } from "./babylon.math.vector.get-angle-between-vectors-on-plane.test-cases";
 
@@ -1617,6 +1618,76 @@ describe("Babylon Vector tests", () => {
                 expect(result.z).toBeCloseTo(4.678272528167059);
                 shouldNotChange = true;
             });
+
+            it("should rotate halfway around for opposite vectors instead of passing through zero", () => {
+                const start = new Vector3(0, 2, 0);
+                const end = new Vector3(0, -2, 0);
+                const result = new Vector3();
+                for (const amount of [0, 0.1, 0.25, 0.5, 0.75, 0.9, 1]) {
+                    Vector3.SlerpToRef(start, end, amount, result);
+                    expect(result.length()).toBeCloseTo(2);
+                    // the angle from the start grows linearly up to PI
+                    expect(result.y / 2).toBeCloseTo(Math.cos(amount * Math.PI));
+                }
+                // exact endpoint
+                Vector3.SlerpToRef(start, end, 1, result);
+                expect(result.x).toBe(end.x);
+                expect(result.y).toBe(end.y);
+                expect(result.z).toBe(end.z);
+                // operands must not be modified
+                expect(start.x).toBe(0);
+                expect(start.y).toBe(2);
+                expect(start.z).toBe(0);
+                expect(end.x).toBe(0);
+                expect(end.y).toBe(-2);
+                expect(end.z).toBe(0);
+                shouldNotChange = true;
+            });
+
+            it("should stay on the unit sphere for nearly opposite vectors", () => {
+                const start = new Vector3(1, 0, 0);
+                const end = new Vector3(-1, 1e-9, 0).normalize();
+                const result = new Vector3();
+                for (const amount of [0.25, 0.5, 0.75]) {
+                    Vector3.SlerpToRef(start, end, amount, result);
+                    expect(result.length()).toBeCloseTo(1);
+                    expect(result.x).toBeCloseTo(Math.cos(amount * Math.PI));
+                    // it turns toward the side the end vector leans to
+                    expect(result.y).toBeCloseTo(Math.sin(amount * Math.PI));
+                }
+                // operands must not be modified
+                expect(start.x).toBe(1);
+                expect(start.y).toBe(0);
+                expect(start.z).toBe(0);
+                const expectedEnd = new Vector3(-1, 1e-9, 0).normalize();
+                expect(end.x).toBe(expectedEnd.x);
+                expect(end.y).toBe(expectedEnd.y);
+                expect(end.z).toBe(expectedEnd.z);
+                shouldNotChange = true;
+            });
+
+            it("should stay on the unit sphere for mixed-coordinate antipodal vectors", () => {
+                // These coordinates trigger catastrophic cancellation in cross(start, end) when end ~= -start.
+                // The midpoint must still land on the unit sphere.
+                const start = new Vector3(0.5, 0.5, Math.SQRT1_2);
+                const end = new Vector3(-0.49999999999999994, -0.5, -Math.SQRT1_2);
+                const result = new Vector3();
+                Vector3.SlerpToRef(start, end, 0.5, result);
+                expect(result.length()).toBeCloseTo(1, 10);
+                // exact endpoint
+                Vector3.SlerpToRef(start, end, 1, result);
+                expect(result.x).toBe(end.x);
+                expect(result.y).toBe(end.y);
+                expect(result.z).toBe(end.z);
+                // operands must not be modified
+                expect(start.x).toBe(0.5);
+                expect(start.y).toBe(0.5);
+                expect(start.z).toBe(Math.SQRT1_2);
+                expect(end.x).toBe(-0.49999999999999994);
+                expect(end.y).toBe(-0.5);
+                expect(end.z).toBe(-Math.SQRT1_2);
+                shouldNotChange = true;
+            });
         });
 
         describe("SmoothToRef", () => {
@@ -2407,6 +2478,104 @@ describe("Babylon Vector tests", () => {
                 expect(result.z).toBe(3);
                 expect(result.w).toBe(4);
                 shouldNotChange = true;
+            });
+        });
+    });
+
+    describe("Quaternion", () => {
+        describe("toEulerAngles", () => {
+            it("round-trips rotations close to a 90 degree pitch", () => {
+                for (const pitch of [1.5, 1.57, 1.5707, -1.5707, Math.PI / 2 - 2e-8, -Math.PI / 2 + 2e-8]) {
+                    const q = Quaternion.FromEulerAngles(pitch, 0.4, 0.7);
+                    const euler = q.toEulerAngles();
+                    const back = Quaternion.FromEulerVector(euler);
+                    expect(Math.abs(Quaternion.Dot(q, back))).toBeCloseTo(1, 12);
+                    expect(euler.x).toBeCloseTo(pitch, 10);
+                }
+            });
+
+            it("keeps the gimbal lock result at exactly 90 degrees", () => {
+                const euler = Quaternion.FromEulerAngles(Math.PI / 2, 0.4, 0).toEulerAngles();
+                expect(euler.x).toBe(Math.PI / 2);
+                expect(euler.y).toBeCloseTo(0.4, 10);
+                expect(euler.z).toBe(0);
+            });
+
+            it("keeps the gimbal lock result at exactly -90 degrees with a roll", () => {
+                const q = Quaternion.FromEulerAngles(-Math.PI / 2, 0.4, 0.3);
+                const euler = q.toEulerAngles();
+                expect(euler.x).toBe(-Math.PI / 2);
+                expect(euler.z).toBe(0);
+                expect(Math.abs(Quaternion.Dot(q, Quaternion.FromEulerVector(euler)))).toBeCloseTo(1, 12);
+            });
+
+            it("returns a zero rotation for the zero quaternion and small multiples of the identity", () => {
+                for (const q of [Quaternion.Zero(), new Quaternion(0, 0, 0, 1e-6)]) {
+                    const euler = q.toEulerAngles();
+                    expect(euler.x).toBeCloseTo(0, 12);
+                    expect(euler.y).toBeCloseTo(0, 12);
+                    expect(euler.z).toBeCloseTo(0, 12);
+                }
+            });
+
+            it("does not depend on the quaternion length", () => {
+                const q = Quaternion.FromEulerAngles(1.5707, 0.4, 0.7);
+                const euler = q.toEulerAngles();
+                const scaled = q.scale(1e-3).toEulerAngles();
+                expect(scaled.x).toBeCloseTo(euler.x, 10);
+                expect(scaled.y).toBeCloseTo(euler.y, 10);
+                expect(scaled.z).toBeCloseTo(euler.z, 10);
+            });
+        });
+    });
+
+    describe("Matrix", () => {
+        describe("LookDirectionLHToRef / LookDirectionRHToRef", () => {
+            it.each([false, true])("preserves the legacy orientation for Matrix and Quaternion (RH=%s)", (isRightHanded) => {
+                const frames = [
+                    [Vector3.Forward(), Vector3.Up()],
+                    [Vector3.Backward(), Vector3.Up()],
+                    [new Vector3(1, 2, 3).normalize(), new Vector3(-2, 1, 0).normalize()],
+                ];
+                const lookDirection = isRightHanded ? Matrix.LookDirectionRH : Matrix.LookDirectionLH;
+                const lookDirectionToRef = isRightHanded ? Matrix.LookDirectionRHToRef : Matrix.LookDirectionLHToRef;
+                const fromLookDirection = isRightHanded ? Quaternion.FromLookDirectionRH : Quaternion.FromLookDirectionLH;
+                const fromLookDirectionToRef = isRightHanded ? Quaternion.FromLookDirectionRHToRef : Quaternion.FromLookDirectionLHToRef;
+
+                for (const [forward, up] of frames) {
+                    const originalForward = forward.clone();
+                    const originalUp = up.clone();
+                    expect(Vector3.Dot(forward, up)).toBeCloseTo(0);
+                    const result = new Matrix();
+                    expect(lookDirectionToRef(forward, up, result)).toBe(result);
+                    expect(result.determinant()).toBeCloseTo(1);
+
+                    const worldForward = Vector3.TransformNormal(Vector3.Forward(), result);
+                    const worldUp = Vector3.TransformNormal(Vector3.Up(), result);
+                    const expectedForward = isRightHanded ? forward : forward.negate();
+                    expect(worldForward.x).toBeCloseTo(expectedForward.x);
+                    expect(worldForward.y).toBeCloseTo(expectedForward.y);
+                    expect(worldForward.z).toBeCloseTo(expectedForward.z);
+                    expect(worldUp.x).toBeCloseTo(up.x);
+                    expect(worldUp.y).toBeCloseTo(up.y);
+                    expect(worldUp.z).toBeCloseTo(up.z);
+
+                    const allocated = lookDirection(forward, up);
+                    const quaternion = new Quaternion();
+                    expect(fromLookDirectionToRef(forward, up, quaternion)).toBe(quaternion);
+                    const quaternionMatrix = Matrix.FromQuaternionToRef(quaternion, new Matrix());
+                    const allocatedQuaternionMatrix = Matrix.FromQuaternionToRef(fromLookDirection(forward, up), new Matrix());
+                    for (let i = 0; i < 16; i++) {
+                        expect(result.m[i]).toBeCloseTo(allocated.m[i]);
+                        expect(result.m[i]).toBeCloseTo(quaternionMatrix.m[i]);
+                        expect(result.m[i]).toBeCloseTo(allocatedQuaternionMatrix.m[i]);
+                    }
+                    if (forward.equals(Vector3.Forward())) {
+                        expect(quaternion.w).toBeCloseTo(isRightHanded ? 1 : 0);
+                    }
+                    expect(forward.equals(originalForward)).toBe(true);
+                    expect(up.equals(originalUp)).toBe(true);
+                }
             });
         });
     });

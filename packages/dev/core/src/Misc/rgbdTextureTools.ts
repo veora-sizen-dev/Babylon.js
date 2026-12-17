@@ -1,11 +1,11 @@
 import { Constants } from "../Engines/constants";
-import { PostProcess } from "../PostProcesses/postProcess";
+import { PostProcess } from "../PostProcesses/postProcess.pure";
 
 import { ApplyPostProcess } from "./textureTools";
 
-import type { Texture } from "../Materials/Textures/texture";
-import type { InternalTexture } from "../Materials/Textures/internalTexture";
-import type { Scene } from "../scene";
+import { type Texture } from "../Materials/Textures/texture";
+import { type InternalTexture } from "../Materials/Textures/internalTexture";
+import { type Scene } from "../scene";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 
 /**
@@ -96,7 +96,7 @@ export class RGBDTextureTools {
                         effect._bindTexture("textureSampler", internalTexture);
                         effect.setFloat2("scale", 1, 1);
                     };
-                    texture.getScene()!.postProcessManager.directRender([rgbdPostProcess], expandedTexture, true);
+                    texture.getScene()?.postProcessManager.directRender([rgbdPostProcess], expandedTexture, true);
 
                     // Cleanup
                     engine.restoreDefaultFramebuffer();

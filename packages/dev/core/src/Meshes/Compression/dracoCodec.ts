@@ -1,7 +1,6 @@
-import { Tools } from "../../Misc/tools";
-import { AutoReleaseWorkerPool } from "../../Misc/workerPool";
-import type { WorkerPool } from "../../Misc/workerPool";
-import type { IDisposable } from "../../scene";
+import { Tools } from "../../Misc/tools.pure";
+import { AutoReleaseWorkerPool, type WorkerPool } from "../../Misc/workerPool";
+import { type IDisposable } from "../../scene";
 import { initializeWebWorker } from "./dracoCompressionWorker";
 
 /**
@@ -75,6 +74,24 @@ export abstract class DracoCodec implements IDisposable {
     protected _modulePromise?: Promise<{ module: unknown /** DecoderModule | EncoderModule */ }>;
 
     /**
+     * When true, this codec is backed by a synchronous native implementation
+     * (e.g. Babylon Native's NativeDraco plugin) and no WebAssembly worker/module
+     * is set up. Subclasses that support native encoding/decoding set this via
+     * {@link _isNativeAvailable}.
+     */
+    protected _useNativeCodec = false;
+
+    /**
+     * Returns true if a synchronous native codec is available and should be used
+     * instead of the WebAssembly/JavaScript module. Defaults to false; overridden
+     * by codecs that have a native implementation.
+     * @returns Whether a native implementation is available
+     */
+    protected _isNativeAvailable(): boolean {
+        return false;
+    }
+
+    /**
      * Checks if the default codec JS module is in scope.
      */
     protected abstract _isModuleAvailable(): boolean;
@@ -97,6 +114,13 @@ export abstract class DracoCodec implements IDisposable {
      * @param configuration The configuration for the DracoCodec instance.
      */
     constructor(configuration: IDracoCodecConfiguration) {
+        // If a synchronous native codec is available (e.g. Babylon Native's NativeDraco plugin) and no
+        // worker pool or JS module was injected, use it and skip all WebAssembly worker/module setup.
+        if (!configuration.workerPool && !configuration.jsModule && this._isNativeAvailable()) {
+            this._useNativeCodec = true;
+            return;
+        }
+
         // check if the codec binary and worker pool was injected
         // Note - it is expected that the developer checked if WebWorker, WebAssembly and the URL object are available
         if (configuration.workerPool) {
@@ -133,8 +157,15 @@ export abstract class DracoCodec implements IDisposable {
 
                 // eslint-disable-next-line @typescript-eslint/promise-function-async
                 return new AutoReleaseWorkerPool(numberOfWorkers, () => {
+                    // synchronous, so that an error creating the worker rejects the task that requested it
                     const worker = new Worker(workerBlobUrl);
-                    return initializeWebWorker(worker, wasmBinary, codecInfo.url);
+                    // a worker that fails to initialize (its script blocked, or the codec module failed to load) rejects the task given
+                    // to it with the error, and leaves the pool
+                    // eslint-disable-next-line github/no-then
+                    return initializeWebWorker(worker, wasmBinary, codecInfo.url).catch((error: unknown) => {
+                        worker.terminate();
+                        throw error;
+                    });
                 });
             });
         } else {

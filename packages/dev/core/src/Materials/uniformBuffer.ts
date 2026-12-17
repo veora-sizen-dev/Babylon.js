@@ -1,12 +1,13 @@
 import { Logger } from "../Misc/logger";
-import type { Nullable, FloatArray } from "../types";
-import type { IMatrixLike, IVector3Like, IVector4Like, IColor3Like, IColor4Like } from "../Maths/math.like";
-import type { Effect } from "./effect";
-import type { ThinTexture } from "../Materials/Textures/thinTexture";
-import type { DataBuffer } from "../Buffers/dataBuffer";
-import type { InternalTexture } from "./Textures/internalTexture";
-import { Tools } from "../Misc/tools";
-import type { AbstractEngine } from "core/Engines/abstractEngine";
+import { type Nullable, type FloatArray } from "../types";
+import { type IMatrixLike, type IVector3Like, type IVector4Like, type IColor3Like, type IColor4Like } from "../Maths/math.like";
+import { type Effect } from "./effect";
+import { type ThinTexture } from "../Materials/Textures/thinTexture";
+import { type DataBuffer } from "../Buffers/dataBuffer";
+import { type InternalTexture } from "./Textures/internalTexture";
+import { Tools } from "../Misc/tools.pure";
+import { type AbstractEngine } from "core/Engines/abstractEngine";
+import { type WebGPUDrawContext } from "../Engines/WebGPU/webgpuDrawContext";
 
 /**
  * Uniform buffer objects.
@@ -27,6 +28,8 @@ export class UniformBuffer {
     private _createBufferOnWrite: boolean;
     private _data: number[];
     private _bufferData: Float32Array;
+    // Word view of _bufferData: integer uniforms are staged and compared through it, so their bit patterns are kept exactly
+    private _bufferDataUInt32: Uint32Array;
     private _dynamic: boolean;
     private _uniformLocations: { [key: string]: number };
     private _uniformSizes: { [key: string]: number };
@@ -40,12 +43,28 @@ export class UniformBuffer {
     private _name: string;
     private _currentFrameId: number;
     private _trackUBOsInFrame: boolean;
+    // Owner-keyed slots (trackUBOsInFrame only): draw context -> index in _buffers, last frame each slot was flushed in,
+    // number of live owners, and slots no longer owned (released by a disposed context, or created for a same-frame overflow)
+    private _slotByOwner: WeakMap<WebGPUDrawContext, number>;
+    // Reverse registrations hold the backlink arrays, not their draw contexts. This allows
+    // eager reciprocal teardown without making the weak owner keys strongly reachable.
+    private _ownerListsBySlot: Map<number, UniformBuffer[]>;
+    private _slotFrameId: number[];
+    private _ownerCount: number;
+    private _freeSlots: number[];
+    // Generation of the staging data (_bufferData): bumped on every write that changes it. Each owner-keyed slot
+    // remembers the generation it was last flushed with, so a draw whose values did not change since that flush
+    // costs one integer compare instead of a full compare of the block against the slot's shadow.
+    private _dataGeneration: number;
+    private _slotGeneration: number[];
 
     // Pool for avoiding memory leaks
     private static _MAX_UNIFORM_SIZE = 256;
     private static _TempBuffer = new Float32Array(UniformBuffer._MAX_UNIFORM_SIZE);
     private static _TempBufferInt32View = new Int32Array(UniformBuffer._TempBuffer.buffer);
     private static _TempBufferUInt32View = new Uint32Array(UniformBuffer._TempBuffer.buffer);
+    // Uint32 views of the staging data and the slots' CPU copies, created once per array, for the word compare
+    private static _WordViews = new WeakMap<Float32Array, Uint32Array>();
 
     /**
      * Lambda to Update a 3x3 Matrix in a uniform buffer.
@@ -251,16 +270,26 @@ export class UniformBuffer {
         this._uniformArraySizes = {};
         this._uniformLocationPointer = 0;
         this._needSync = false;
-        this._trackUBOsInFrame = false;
+        this._dataGeneration = 0;
+        this._buffer = null;
+        this._bufferData = undefined as any;
+        this._bufferDataUInt32 = undefined as any;
+        this._currentEffect = undefined as any;
+        this._currentEffectName = "";
 
-        if ((trackUBOsInFrame === undefined && this._engine._features.trackUbosInFrame) || trackUBOsInFrame === true) {
-            this._buffers = [];
-            this._bufferIndex = -1;
-            this._bufferUpdatedLastFrame = false;
-            this._createBufferOnWrite = false;
-            this._currentFrameId = 0;
-            this._trackUBOsInFrame = true;
-        }
+        const trackInFrame = (trackUBOsInFrame === undefined && this._engine._features.trackUbosInFrame) || trackUBOsInFrame === true;
+        this._trackUBOsInFrame = trackInFrame;
+        this._buffers = trackInFrame ? [] : (undefined as any);
+        this._bufferIndex = -1;
+        this._bufferUpdatedLastFrame = false;
+        this._createBufferOnWrite = false;
+        this._currentFrameId = 0;
+        this._ownerListsBySlot = trackInFrame ? new Map() : (undefined as any);
+        this._slotByOwner = trackInFrame ? new WeakMap() : (undefined as any);
+        this._slotFrameId = trackInFrame ? [] : (undefined as any);
+        this._ownerCount = 0;
+        this._freeSlots = trackInFrame ? [] : (undefined as any);
+        this._slotGeneration = trackInFrame ? [] : (undefined as any);
 
         if (this._noUBO) {
             this.updateMatrix3x3 = this._updateMatrix3x3ForEffect;
@@ -325,6 +354,34 @@ export class UniformBuffer {
      */
     public get useUbo(): boolean {
         return !this._noUBO;
+    }
+
+    /**
+     * Checks that every uniform of another buffer has the same offset, size and shape in this one (an array has the same element
+     * size and length: a float[2] and a vec4[2] take the same padded size), so that this buffer can be bound to an effect compiled
+     * for the layout of the other one. The buffer does not know the scalar type of a uniform (float or int). A buffer created from
+     * packed data has no named uniforms: only its size can be checked
+     * @param other the buffer whose layout the effect was compiled for
+     * @returns true if this buffer can be bound in place of the other one
+     * @internal
+     */
+    public _hasCompatibleLayout(other: UniformBuffer): boolean {
+        if (!this._uniformNames.length) {
+            return (this._bufferData?.length ?? this._data.length) >= (other._bufferData?.length ?? other._data.length);
+        }
+        for (const name in other._uniformLocations) {
+            const arraySizes = this._uniformArraySizes[name];
+            const otherArraySizes = other._uniformArraySizes[name];
+            if (
+                this._uniformLocations[name] !== other._uniformLocations[name] ||
+                this._uniformSizes[name] !== other._uniformSizes[name] ||
+                arraySizes?.strideSize !== otherArraySizes?.strideSize ||
+                arraySizes?.arraySize !== otherArraySizes?.arraySize
+            ) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -569,6 +626,8 @@ export class UniformBuffer {
         // See spec, alignment must be filled as a vec4
         this._fillAlignment(4);
         this._bufferData = new Float32Array(this._data);
+        this._bufferDataUInt32 = new Uint32Array(this._bufferData.buffer, this._bufferData.byteOffset, this._bufferData.length);
+        this._dataGeneration++;
 
         this._rebuild();
 
@@ -615,8 +674,23 @@ export class UniformBuffer {
         if (this._trackUBOsInFrame) {
             this._buffers = [];
             this._currentFrameId = 0;
+            this._resetOwnerSlots();
         }
         this._rebuild();
+    }
+
+    private _resetOwnerSlots(): void {
+        if (this._ownerListsBySlot) {
+            for (const list of this._ownerListsBySlot.values()) {
+                this._removeOwnerBacklink(list);
+            }
+        }
+        this._ownerListsBySlot = new Map();
+        this._slotByOwner = new WeakMap();
+        this._slotFrameId = [];
+        this._ownerCount = 0;
+        this._freeSlots = [];
+        this._slotGeneration = [];
     }
 
     /** @internal */
@@ -643,19 +717,31 @@ export class UniformBuffer {
         return this._currentEffect;
     }
 
+    // Compares the packed 32-bit words, not their float values: integer uniforms share the float storage, and as floats
+    // 0x80000000 (-0) equals 0 while words that are NaN (e.g. -1) never equal themselves.
     private _buffersEqual(buf1: Float32Array, buf2: Float32Array): boolean {
-        for (let i = 0; i < buf1.length; ++i) {
-            if (buf1[i] !== buf2[i]) {
+        const words1 = UniformBuffer._GetWordView(buf1);
+        const words2 = UniformBuffer._GetWordView(buf2);
+        for (let i = 0; i < words1.length; ++i) {
+            if (words1[i] !== words2[i]) {
                 return false;
             }
         }
         return true;
     }
 
-    private _copyBuffer(src: Float32Array, dst: Float32Array): void {
-        for (let i = 0; i < src.length; ++i) {
-            dst[i] = src[i];
+    private static _GetWordView(buf: Float32Array): Uint32Array {
+        let words = UniformBuffer._WordViews.get(buf);
+        if (!words) {
+            words = new Uint32Array(buf.buffer, buf.byteOffset, buf.length);
+            UniformBuffer._WordViews.set(buf, words);
         }
+        return words;
+    }
+
+    // Same-type TypedArray.set copies the bytes, so a NaN word (an integer such as -1) and -0 reach the CPU copy bit for bit
+    private _copyBuffer(src: Float32Array, dst: Float32Array): void {
+        dst.set(src);
     }
 
     /**
@@ -666,6 +752,19 @@ export class UniformBuffer {
     public update(): void {
         if (this._noUBO) {
             return;
+        }
+
+        // Frame rollover first, so a flush in a new frame never acts on the previous frame's buffer protection (no-op after setDataBuffer())
+        this._checkNewFrame();
+
+        if (this._createBufferOnWrite && this._needSync && !this._dynamic && this._buffer) {
+            // Values still pending from an earlier frame, while a draw encoded again from its recorded commands references the current buffer:
+            // flush them to another buffer, so the recorded draw keeps reading what it was recorded with. Not needed when the current buffer
+            // already holds these values: the comparison below then skips the upload and the buffer stays bound
+            const shadow = this._buffers.length > 1 ? this._buffers[this._bufferIndex][1] : undefined;
+            if (!shadow || !this._buffersEqual(this._bufferData, shadow)) {
+                this._createNewBuffer();
+            }
         }
 
         this.bindUniformBuffer();
@@ -680,14 +779,16 @@ export class UniformBuffer {
             return;
         }
 
-        if (this._buffers && this._buffers.length > 1 && this._buffers[this._bufferIndex][1]) {
-            if (this._buffersEqual(this._bufferData, this._buffers[this._bufferIndex][1]!)) {
+        // Keep the CPU copy of the current buffer in step with every upload, also while it is the only buffer (no comparison then):
+        // once another buffer is added, the comparisons above and below rely on it
+        const currentShadow = this._buffers && this._bufferIndex >= 0 ? this._buffers[this._bufferIndex]?.[1] : undefined;
+        if (currentShadow) {
+            if (this._buffers.length > 1 && this._buffersEqual(this._bufferData, currentShadow)) {
                 this._needSync = false;
                 this._createBufferOnWrite = this._trackUBOsInFrame;
                 return;
-            } else {
-                this._copyBuffer(this._bufferData, this._buffers[this._bufferIndex][1]!);
             }
+            this._copyBuffer(this._bufferData, currentShadow);
         }
 
         this._bufferUpdatedLastFrame = true;
@@ -696,6 +797,206 @@ export class UniformBuffer {
 
         this._needSync = false;
         this._createBufferOnWrite = this._trackUBOsInFrame;
+    }
+
+    /**
+     * Flushes the current uniform values into the GPU buffer owned by the draw context.
+     * Invariant: `_buffers[i][1]` (the CPU shadow) always holds what the GPU buffer of slot i contains.
+     * @param owner the draw context on behalf of which the update is done
+     * @internal
+     */
+    public _updateOwnerKeyed(owner: WebGPUDrawContext): void {
+        if (this._noUBO || !this._trackUBOsInFrame) {
+            this.update();
+            return;
+        }
+        if (!this._buffer) {
+            this.create(); // _rebuild pushes slot 0, created from _bufferData, with a shadow copy of it
+        }
+
+        this._checkNewFrame();
+
+        let idx = this._slotByOwner.get(owner);
+        if (idx === undefined) {
+            if (this._ownerCount === 0 && this._buffers.length === 1 && this._freeSlots.length === 0) {
+                // the slot create() made and nobody has owned yet: hand it to the first owner instead of leaving it unused.
+                // (Once an owner has released it, it is in _freeSlots and must be taken from there, or two owners could share it.)
+                idx = 0;
+            } else {
+                idx = this._takeFreeSlot(true);
+            }
+            this._slotByOwner.set(owner, idx);
+            this._ownerCount++;
+            if (!owner._uniformBuffersWithOwnedSlot) {
+                owner._uniformBuffersWithOwnedSlot = [];
+            }
+            owner._uniformBuffersWithOwnedSlot.push(this);
+            this._ownerListsBySlot.set(idx, owner._uniformBuffersWithOwnedSlot);
+        }
+
+        if (this._slotGeneration[idx] === this._dataGeneration) {
+            // The slot was last flushed with exactly the current data and nothing has been written since: nothing to
+            // compare, nothing to upload, and no same-frame conflict is possible either (same bytes).
+            this._bufferIndex = idx;
+            this._buffer = this._buffers[idx][0];
+            this.bindUniformBuffer();
+            this._slotFrameId[idx] = this._currentFrameId;
+            this._needSync = false;
+            this._createBufferOnWrite = false;
+            return;
+        }
+
+        const owned = this._buffers[idx][1];
+        if (this._slotFrameId[idx] === this._currentFrameId && owned && !this._buffersEqual(this._bufferData, owned)) {
+            // The same context flushes a second time in the same frame with different values: the GPU has not consumed the
+            // first values yet, so they must not be overwritten. Use a slot nobody owns for this flush.
+            idx = this._takeFreeSlot(false);
+        }
+
+        this._bufferIndex = idx;
+        this._buffer = this._buffers[idx][0];
+        this.bindUniformBuffer();
+
+        const shadow = this._buffers[idx][1];
+        if (!shadow || !this._buffersEqual(this._bufferData, shadow)) {
+            if (shadow) {
+                this._copyBuffer(this._bufferData, shadow);
+            }
+            this._bufferUpdatedLastFrame = true;
+            this._engine.updateUniformBuffer(this._buffer, this._bufferData);
+        }
+
+        this._slotFrameId[idx] = this._currentFrameId;
+        this._slotGeneration[idx] = this._dataGeneration;
+        this._needSync = false;
+        this._createBufferOnWrite = false; // slots are keyed on the owner, the updateXXX methods must never switch buffer
+    }
+
+    /**
+     * Gets a slot that is not owned by any draw context and has not been flushed in the current frame, creating one if needed.
+     * @param takeOwnership true to remove the slot from the free list (it is going to be owned by a context)
+     * @returns the slot index
+     */
+    private _takeFreeSlot(takeOwnership: boolean): number {
+        for (let i = 0; i < this._freeSlots.length; ++i) {
+            const idx = this._freeSlots[i];
+            if (this._slotFrameId[idx] !== this._currentFrameId) {
+                if (takeOwnership) {
+                    this._freeSlots[i] = this._freeSlots[this._freeSlots.length - 1];
+                    this._freeSlots.pop();
+                }
+                return idx;
+            }
+        }
+
+        this._rebuild();
+        const idx = this._buffers.length - 1;
+        if (!takeOwnership) {
+            this._freeSlots.push(idx);
+        }
+        return idx;
+    }
+
+    /**
+     * Releases the slot owned by a draw context (called when the context is disposed), so that another context can reuse it.
+     * @param owner the draw context
+     * @internal
+     */
+    public _releaseOwnerSlot(owner: WebGPUDrawContext): void {
+        const idx = this._slotByOwner?.get(owner);
+        if (idx === undefined) {
+            return;
+        }
+        this._slotByOwner.delete(owner);
+        const list = this._ownerListsBySlot.get(idx);
+        if (list) {
+            this._removeOwnerBacklink(list);
+            this._ownerListsBySlot.delete(idx);
+        }
+        this._ownerCount--;
+        // Keep _slotFrameId: a draw encoded earlier this frame may still need these bytes.
+        this._freeSlots.push(idx);
+    }
+
+    /**
+     * Whether the slots owned by two draw contexts hold the same bytes (see WebGPUEngine._hasSameDrawValues). Two slots flushed
+     * with the same data generation do; otherwise their CPU copies are compared, and a slot found equal takes the generation of
+     * the other one (the data generation changes on every change, also when the data comes back to what it was)
+     * @param owner the draw context
+     * @param reference the draw context it is compared to
+     * @returns true if the slots hold the same bytes
+     * @internal
+     */
+    public _isOwnerSlotEqual(owner: WebGPUDrawContext, reference: WebGPUDrawContext): boolean {
+        const idx = this._slotByOwner?.get(owner);
+        const referenceIdx = this._slotByOwner?.get(reference);
+        if (idx === undefined || referenceIdx === undefined) {
+            return false;
+        }
+        if (this._slotGeneration[idx] === this._slotGeneration[referenceIdx]) {
+            return true;
+        }
+        const data = this._buffers[idx][1];
+        const referenceData = this._buffers[referenceIdx][1];
+        if (!data || !referenceData || !this._buffersEqual(data, referenceData)) {
+            return false;
+        }
+        this._slotGeneration[idx] = this._slotGeneration[referenceIdx];
+        return true;
+    }
+
+    /**
+     * Marks the slot owned by a draw context as used in the current frame, as a flush does: a draw encoded again from its recorded
+     * commands references it
+     * @param owner the draw context
+     * @internal
+     */
+    public _markOwnerSlotUsed(owner: WebGPUDrawContext): void {
+        const idx = this._slotByOwner?.get(owner);
+        if (idx !== undefined) {
+            this._checkNewFrame();
+            this._slotFrameId[idx] = this._currentFrameId;
+        }
+    }
+
+    /**
+     * Whether the last flush on behalf of a draw context used the slot it owns (and not a slot taken for a second flush in the frame)
+     * @param owner the draw context
+     * @returns true if the owned slot is bound
+     * @internal
+     */
+    public _isOwnerSlotBound(owner: WebGPUDrawContext): boolean {
+        return this._slotByOwner?.get(owner) === this._bufferIndex;
+    }
+
+    /**
+     * Whether the buffer bound last is the first one of the frame: a draw recorded with a later one depends on the order of the
+     * frame's writes
+     * @returns true if it is the first buffer
+     * @internal
+     */
+    public _isFirstBufferBound(): boolean {
+        return this._noUBO || !this._trackUBOsInFrame || this._bufferIndex <= 0;
+    }
+
+    /**
+     * Marks the buffer bound now as used in the current frame, as an update does: a draw encoded again from its recorded commands binds
+     * it without updating it, and the first write of a frame would otherwise go to that buffer, under the draw, instead of a new one
+     * @internal
+     */
+    public _markBufferUsed(): void {
+        if (this._trackUBOsInFrame) {
+            this._checkNewFrame();
+            this._createBufferOnWrite = true;
+        }
+    }
+
+    private _removeOwnerBacklink(list: UniformBuffer[]): void {
+        const index = list.indexOf(this);
+        if (index !== -1) {
+            list[index] = list[list.length - 1];
+            list.pop();
+        }
     }
 
     private _createNewBuffer() {
@@ -714,10 +1015,13 @@ export class UniformBuffer {
             this._currentFrameId = this._engine.frameId;
             this._createBufferOnWrite = false;
             if (this._buffers && this._buffers.length > 0) {
+                // Values staged in an earlier frame and not flushed by update() yet are still pending: keep them marked for upload, or a later
+                // write of equal values would find nothing changed and the GPU buffer would keep the older values
+                const pendingSync = this._needSync;
                 if (this._buffers.length === 1) {
-                    this._needSync = !this._bufferUpdatedLastFrame;
+                    this._needSync = pendingSync || !this._bufferUpdatedLastFrame;
                 } else {
-                    this._needSync = this._bufferIndex !== 0;
+                    this._needSync = pendingSync || this._bufferIndex !== 0;
                 }
                 this._bufferIndex = 0;
                 this._buffer = this._buffers[this._bufferIndex][0];
@@ -751,28 +1055,72 @@ export class UniformBuffer {
             this.create();
         }
 
+        // The int/uint setters (and the float ones) stage their values in _TempBuffer: compare and copy those as 32-bit words.
+        // As floats, an integer can be -0 (0x80000000, equal to 0) or a NaN (never equal to itself, and a signaling NaN can be
+        // rewritten as a quiet one when read as a number, e.g. -4194305 becomes -1).
+        const words = data === UniformBuffer._TempBuffer ? UniformBuffer._TempBufferUInt32View : null;
+
         if (!this._dynamic) {
             // Cache for static uniform buffers
             let changed = false;
 
-            for (let i = 0; i < size; i++) {
+            if (words) {
+                const dst = this._bufferDataUInt32;
+                for (let i = 0; i < size; i++) {
+                    if (dst[location + i] !== words[i]) {
+                        if (!changed) {
+                            changed = true;
+                            if (this._createBufferOnWrite) {
+                                this._createNewBuffer();
+                            }
+                        }
+                        dst[location + i] = words[i];
+                    }
+                }
+            } else if (size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) {
                 // We are checking the matrix cache before calling updateUniform so we do not need to check it here
                 // Hence the test for size === 16 to simply commit the matrix values
-                if ((size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) || this._bufferData[location + i] !== Math.fround(data[i])) {
-                    changed = true;
-                    if (this._createBufferOnWrite) {
-                        this._createNewBuffer();
+                changed = true;
+                if (this._createBufferOnWrite) {
+                    this._createNewBuffer();
+                }
+                const dst = this._bufferData;
+                for (let i = 0; i < 16; i++) {
+                    dst[location + i] = data[i];
+                }
+            } else {
+                const dst = this._bufferData;
+                for (let i = 0; i < size; i++) {
+                    if (dst[location + i] !== Math.fround(data[i])) {
+                        if (!changed) {
+                            changed = true;
+                            if (this._createBufferOnWrite) {
+                                this._createNewBuffer();
+                            }
+                        }
+                        dst[location + i] = data[i];
                     }
-                    this._bufferData[location + i] = data[i];
                 }
             }
 
             this._needSync = this._needSync || changed;
+            if (changed) {
+                this._dataGeneration++;
+            }
+        } else if (words) {
+            // No cache for dynamic
+            const dst = this._bufferDataUInt32;
+            for (let i = 0; i < size; i++) {
+                dst[location + i] = words[i];
+            }
+            this._dataGeneration++;
         } else {
             // No cache for dynamic
+            const dst = this._bufferData;
             for (let i = 0; i < size; i++) {
-                this._bufferData[location + i] = data[i];
+                dst[location + i] = data[i];
             }
+            this._dataGeneration++;
         }
     }
 
@@ -796,6 +1144,8 @@ export class UniformBuffer {
         }
 
         const arraySizes = this._uniformArraySizes[uniformName];
+        // Integer arrays are staged in _TempBuffer: compare and copy them as words (see updateUniform)
+        const words = data === UniformBuffer._TempBuffer ? UniformBuffer._TempBufferUInt32View : null;
 
         if (!this._dynamic) {
             // Cache for static uniform buffers
@@ -803,12 +1153,17 @@ export class UniformBuffer {
             let countToFour = 0;
             let baseStride = 0;
             for (let i = 0; i < size; i++) {
-                if (this._bufferData[location + baseStride * 4 + countToFour] !== Tools.FloatRound(data[i])) {
+                const index = location + baseStride * 4 + countToFour;
+                if (words ? this._bufferDataUInt32[index] !== words[i] : this._bufferData[index] !== Tools.FloatRound(data[i])) {
                     changed = true;
                     if (this._createBufferOnWrite) {
                         this._createNewBuffer();
                     }
-                    this._bufferData[location + baseStride * 4 + countToFour] = data[i];
+                    if (words) {
+                        this._bufferDataUInt32[index] = words[i];
+                    } else {
+                        this._bufferData[index] = data[i];
+                    }
                 }
                 countToFour++;
                 if (countToFour === arraySizes.strideSize) {
@@ -821,11 +1176,38 @@ export class UniformBuffer {
             }
 
             this._needSync = this._needSync || changed;
+            if (changed) {
+                this._dataGeneration++;
+            }
+        } else if (words && arraySizes && size <= arraySizes.arraySize * arraySizes.strideSize) {
+            // No cache for dynamic. Packed input for a registered array: same layout as the static path, each element padded to a vec4.
+            // Flat uniforms and input that is already padded are copied word for word below
+            let countToFour = 0;
+            let baseStride = 0;
+            for (let i = 0; i < size; i++) {
+                this._bufferDataUInt32[location + baseStride * 4 + countToFour] = words[i];
+                countToFour++;
+                if (countToFour === arraySizes.strideSize) {
+                    for (; countToFour < 4; countToFour++) {
+                        this._bufferDataUInt32[location + baseStride * 4 + countToFour] = 0;
+                    }
+                    countToFour = 0;
+                    baseStride++;
+                }
+            }
+            this._dataGeneration++;
+        } else if (words) {
+            // No cache for dynamic
+            for (let i = 0; i < size; i++) {
+                this._bufferDataUInt32[location + i] = words[i];
+            }
+            this._dataGeneration++;
         } else {
             // No cache for dynamic
             for (let i = 0; i < size; i++) {
                 this._bufferData[location + i] = data[i];
             }
+            this._dataGeneration++;
         }
     }
 
@@ -1209,9 +1591,10 @@ export class UniformBuffer {
                 this._buffer = dataBuffer;
                 this._createBufferOnWrite = false;
                 this._currentEffect = undefined as any;
-                // Note that if _buffers.length == 1, we don't copy _bufferData into _buffers[_bufferIndex][1] (see the update() method), and _bufferData already contains the right data
+                // Note that if _buffers.length == 1, _bufferData already contains the right data (it was last flushed to this only buffer)
                 if (this._buffers.length > 1 && this._buffers[b][1]) {
                     this._bufferData.set(this._buffers[b][1]!);
+                    this._dataGeneration++;
                 }
                 this._valueCache = {};
                 // The following line prevents the current buffer (_buffer / _bufferIndex) from being updated during subsequent calls to updateXXX() due to a call to _checkNewFrame()
@@ -1250,10 +1633,14 @@ export class UniformBuffer {
         }
 
         if (this._trackUBOsInFrame && this._buffers) {
+            this._resetOwnerSlots();
             for (let i = 0; i < this._buffers.length; ++i) {
                 const buffer = this._buffers[i][0];
                 this._engine._releaseBuffer(buffer);
             }
+            this._buffers = [];
+            this._buffer = null;
+            this._bufferIndex = -1;
         } else if (this._buffer && this._engine._releaseBuffer(this._buffer)) {
             this._buffer = null;
         }

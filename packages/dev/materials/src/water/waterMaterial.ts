@@ -1,32 +1,31 @@
 /* eslint-disable @typescript-eslint/naming-convention */
-import type { Nullable } from "core/types";
+import { type Nullable } from "core/types";
 import { serializeAsVector2, serializeAsTexture, serialize, expandToProperty, serializeAsColor3 } from "core/Misc/decorators";
 import { SerializationHelper } from "core/Misc/decorators.serialization";
 import { Matrix, TmpVectors, Vector2, Vector3 } from "core/Maths/math.vector";
 import { Color3 } from "core/Maths/math.color";
 import { Plane } from "core/Maths/math.plane";
-import type { IAnimatable } from "core/Animations/animatable.interface";
+import { type IAnimatable } from "core/Animations/animatable.interface";
 import { Constants } from "core/Engines/constants";
 import { SmartArray } from "core/Misc/smartArray";
-import type { Observer } from "core/Misc/observable";
-import type { BaseTexture } from "core/Materials/Textures/baseTexture";
+import { type Observer } from "core/Misc/observable";
+import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
-import type { IEffectCreationOptions } from "core/Materials/effect";
+import { type IEffectCreationOptions } from "core/Materials/effect";
 import { MaterialDefines } from "core/Materials/materialDefines";
-import type { IImageProcessingConfigurationDefines } from "core/Materials/imageProcessingConfiguration.defines";
+import { type IImageProcessingConfigurationDefines } from "core/Materials/imageProcessingConfiguration.defines";
 import { ImageProcessingConfiguration } from "core/Materials/imageProcessingConfiguration";
 import { PushMaterial } from "core/Materials/pushMaterial";
 import { MaterialFlags } from "core/Materials/materialFlags";
 import { VertexBuffer } from "core/Buffers/buffer";
-import type { AbstractMesh } from "core/Meshes/abstractMesh";
-import type { SubMesh } from "core/Meshes/subMesh";
-import type { Mesh } from "core/Meshes/mesh";
-import type { Camera } from "core/Cameras/camera";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
+import { type SubMesh } from "core/Meshes/subMesh";
+import { type Mesh } from "core/Meshes/mesh";
+import { type Camera } from "core/Cameras/camera";
 import { Scene } from "core/scene";
 import { RegisterClass } from "core/Misc/typeStore";
+import { _ShaderImportLoader } from "core/Misc/shaderImportLoader";
 
-import "./water.fragment";
-import "./water.vertex";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { CreateGround } from "core/Meshes/Builders/groundBuilder";
 import { AddClipPlaneUniforms, BindClipPlane } from "core/Materials/clipPlaneMaterialHelper";
@@ -80,6 +79,7 @@ class WaterMaterialDefines extends MaterialDefines implements IImageProcessingCo
     public USE_WORLD_COORDINATES = false;
 
     public IMAGEPROCESSING = false;
+    public WHITEBALANCE = false;
     public VIGNETTE = false;
     public VIGNETTEBLENDMODEMULTIPLY = false;
     public VIGNETTEBLENDMODEOPAQUE = false;
@@ -108,7 +108,7 @@ export class WaterMaterial extends PushMaterial {
     @serializeAsTexture("bumpTexture")
     private _bumpTexture: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public bumpTexture: BaseTexture;
+    public accessor bumpTexture: BaseTexture;
 
     @serializeAsColor3()
     public diffuseColor = new Color3(1, 1, 1);
@@ -122,12 +122,12 @@ export class WaterMaterial extends PushMaterial {
     @serialize("disableLighting")
     private _disableLighting = false;
     @expandToProperty("_markAllSubMeshesAsLightsDirty")
-    public disableLighting: boolean;
+    public accessor disableLighting: boolean;
 
     @serialize("maxSimultaneousLights")
     private _maxSimultaneousLights = 4;
     @expandToProperty("_markAllSubMeshesAsLightsDirty")
-    public maxSimultaneousLights: number;
+    public accessor maxSimultaneousLights: number;
 
     /**
      * Defines the wind force.
@@ -155,7 +155,7 @@ export class WaterMaterial extends PushMaterial {
     @serialize("bumpSuperimpose")
     private _bumpSuperimpose = false;
     @expandToProperty("_markAllSubMeshesAsMiscDirty")
-    public bumpSuperimpose: boolean;
+    public accessor bumpSuperimpose: boolean;
 
     /**
      * Defines wether or not color refraction and reflection differently with .waterColor2 and .colorBlendFactor2. Non-linear (physically correct) fresnel.
@@ -163,7 +163,7 @@ export class WaterMaterial extends PushMaterial {
     @serialize("fresnelSeparate")
     private _fresnelSeparate = false;
     @expandToProperty("_markAllSubMeshesAsMiscDirty")
-    public fresnelSeparate: boolean;
+    public accessor fresnelSeparate: boolean;
 
     /**
      * Defines wether or not bump Wwves modify the reflection.
@@ -171,7 +171,7 @@ export class WaterMaterial extends PushMaterial {
     @serialize("bumpAffectsReflection")
     private _bumpAffectsReflection = false;
     @expandToProperty("_markAllSubMeshesAsMiscDirty")
-    public bumpAffectsReflection: boolean;
+    public accessor bumpAffectsReflection: boolean;
 
     /**
      * Defines the water color blended with the refraction (near).
@@ -225,7 +225,7 @@ export class WaterMaterial extends PushMaterial {
     @serialize("useWorldCoordinatesForWaveDeformation")
     private _useWorldCoordinatesForWaveDeformation = false;
     @expandToProperty("_markAllSubMeshesAsMiscDirty")
-    public useWorldCoordinatesForWaveDeformation: boolean;
+    public accessor useWorldCoordinatesForWaveDeformation: boolean;
 
     protected _renderTargets = new SmartArray<RenderTargetTexture>(16);
 
@@ -241,6 +241,10 @@ export class WaterMaterial extends PushMaterial {
     private _offsetMirror: Matrix = Matrix.Zero();
     private _tempPlane: Plane = new Plane(0, 0, 0, 0);
     private _lastTime: number = 0;
+    private static readonly _ShaderLoader = /*#__PURE__*/ new _ShaderImportLoader(
+        () => [import("./water.vertex"), import("./water.fragment")],
+        () => [import("./wgsl/water.vertex"), import("./wgsl/water.fragment")]
+    );
     private _lastDeltaTime: number = 0;
 
     private _waitingRenderList: Nullable<string[]>;
@@ -260,13 +264,15 @@ export class WaterMaterial extends PushMaterial {
      * @param name
      * @param scene
      * @param renderTargetSize
+     * @param forceGLSL Use the GLSL code generation for the shader (even on WebGPU). Default is false
      */
     constructor(
         name: string,
         scene?: Scene,
-        public renderTargetSize: Vector2 = new Vector2(512, 512)
+        public renderTargetSize: Vector2 = new Vector2(512, 512),
+        forceGLSL = false
     ) {
-        super(name, scene);
+        super(name, scene, undefined, forceGLSL);
 
         this._createRenderTargets(this.getScene(), renderTargetSize);
 
@@ -547,8 +553,9 @@ export class WaterMaterial extends PushMaterial {
                 samplers: samplers,
                 defines: defines,
                 maxSimultaneousLights: this.maxSimultaneousLights,
+                shaderLanguage: this._shaderLanguage,
             });
-            subMesh.setEffect(
+            subMesh._takeEffect(
                 scene.getEngine().createEffect(
                     shaderName,
                     <IEffectCreationOptions>{
@@ -561,6 +568,8 @@ export class WaterMaterial extends PushMaterial {
                         onCompiled: this.onCompiled,
                         onError: this.onError,
                         indexParameters: { maxSimultaneousLights: this._maxSimultaneousLights },
+                        shaderLanguage: this._shaderLanguage,
+                        extraInitializationsAsync: WaterMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),
                     },
                     engine
                 ),
@@ -878,6 +887,24 @@ export class WaterMaterial extends PushMaterial {
 
     public override getClassName(): string {
         return "WaterMaterial";
+    }
+
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(subMesh?: SubMesh, renderPassId?: number, useInstances?: boolean): boolean {
+        if (this.isFrozen && subMesh) {
+            const drawWrapper = subMesh._drawWrapperOverride ?? subMesh._getDrawWrapper(renderPassId, false);
+            const defines = drawWrapper?.defines;
+            if (
+                drawWrapper?.effect &&
+                drawWrapper._wasPreviouslyReady &&
+                (useInstances === undefined || drawWrapper._wasPreviouslyUsingInstances === useInstances) &&
+                defines &&
+                typeof defines !== "string"
+            ) {
+                return !(defines as WaterMaterialDefines).USE_WORLD_COORDINATES;
+            }
+        }
+        return !this._useWorldCoordinatesForWaveDeformation;
     }
 
     // Statics

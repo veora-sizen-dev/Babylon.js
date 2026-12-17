@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/naming-convention */
-import type { Engine } from "core/Engines/engine";
-import type { Scene } from "core/scene";
-import type { WebGPUEngine } from "core/Engines/webgpuEngine";
+import { type Engine } from "core/Engines/engine";
+import { type Scene } from "core/scene";
+import { type WebGPUEngine } from "core/Engines/webgpuEngine";
 
 interface StacktracedObject {
     stackTrace: string;
@@ -37,6 +37,6 @@ declare global {
                 opts?: { sync?: boolean; cacheGlobally?: boolean; filter?: (line: string) => boolean }
             ) => string;
         };
-        sourcemapPromises: Promise<?StacktracedObject>[];
+        sourcemapPromises: Promise<StacktracedObject>[];
     }
 }

@@ -1,25 +1,24 @@
-import { _WarnImport } from "core/Misc/devTools";
 import { IsDocumentAvailable } from "core/Misc/domManagement";
-import type { IFileRequest } from "core/Misc/fileRequest";
-import type { LoadFileError } from "core/Misc/fileTools";
-import type { IWebRequest } from "core/Misc/interfaces/iWebRequest";
-import type { WebRequest } from "core/Misc/webRequest";
-import type { IOfflineProvider } from "core/Offline/IOfflineProvider";
-import type { Nullable } from "core/types";
+import { type IFileRequest } from "core/Misc/fileRequest";
+import { type LoadFileError } from "core/Misc/fileTools";
+import { type IWebRequest } from "core/Misc/interfaces/iWebRequest";
+import { type WebRequest } from "core/Misc/webRequest";
+import { type IOfflineProvider } from "core/Offline/IOfflineProvider";
+import { type Nullable } from "core/types";
+import { _WarnImport } from "core/Misc/devTools";
 import { Constants } from "./constants";
+import { type AbstractEngine } from "./abstractEngine";
 
+/**
+ * Injection seam for file/image loading. The implementations live in
+ * `fileTools.pure` and are registered here as a side effect by `fileTools.ts`
+ * (via `RegisterFileTools`). Keeping them behind this mutable context object —
+ * instead of importing them directly into the always-loaded engine classes —
+ * lets bundlers tree-shake all file-loading code out of builds that never
+ * import the `fileTools` side effect (e.g. a minimal thin-engine build).
+ * @internal
+ */
 export const EngineFunctionContext: {
-    /**
-     * Loads a file from a url
-     * @param url url to load
-     * @param onSuccess callback called when the file successfully loads
-     * @param onProgress callback called while file is loading (if the server supports this mode)
-     * @param offlineProvider defines the offline provider for caching
-     * @param useArrayBuffer defines a boolean indicating that date must be returned as ArrayBuffer
-     * @param onError callback called when the file fails to load
-     * @returns a file request object
-     * @internal
-     */
     loadFile?: (
         url: string,
         onSuccess: (data: string | ArrayBuffer, responseURL?: string) => void,
@@ -28,6 +27,15 @@ export const EngineFunctionContext: {
         useArrayBuffer?: boolean,
         onError?: (request?: WebRequest, exception?: LoadFileError) => void
     ) => IFileRequest;
+    loadImage?: (
+        input: string | ArrayBuffer | ArrayBufferView | Blob,
+        onLoad: (img: HTMLImageElement | ImageBitmap) => void,
+        onError: (message?: string, exception?: any) => void,
+        offlineProvider: Nullable<IOfflineProvider>,
+        mimeType?: string,
+        imageBitmapOptions?: ImageBitmapOptions,
+        engine?: Nullable<AbstractEngine>
+    ) => Nullable<HTMLImageElement>;
 } = {};
 
 /**
@@ -56,12 +64,13 @@ export function _LoadFile(
         onError?: (request?: WebRequest, exception?: LoadFileError) => void
     ) => IFileRequest
 ): IFileRequest {
-    const loadFile = injectedLoadFile || EngineFunctionContext.loadFile;
-    if (loadFile) {
-        const request = loadFile(url, onSuccess, onProgress, offlineProvider, useArrayBuffer, onError);
-        return request;
+    const loadFileFn = injectedLoadFile || EngineFunctionContext.loadFile;
+    if (!loadFileFn) {
+        // The fileTools side effect was never imported, so no loader is registered.
+        throw _WarnImport("FileTools");
     }
-    throw _WarnImport("FileTools");
+    const request = loadFileFn(url, onSuccess, onProgress, offlineProvider, useArrayBuffer, onError);
+    return request;
 }
 
 /**

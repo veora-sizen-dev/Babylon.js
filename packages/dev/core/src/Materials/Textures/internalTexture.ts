@@ -1,12 +1,12 @@
 import { Observable } from "../../Misc/observable";
-import type { ImageSource, Nullable, int } from "../../types";
-import type { ICanvas, ICanvasRenderingContext } from "../../Engines/ICanvas";
-import type { IHardwareTextureWrapper } from "./hardwareTextureWrapper";
+import { type ImageSource, type Nullable, type int } from "../../types";
+import { type ICanvas, type ICanvasRenderingContext } from "../../Engines/ICanvas";
+import { type IHardwareTextureWrapper } from "./hardwareTextureWrapper";
 import { TextureSampler } from "./textureSampler";
 
-import type { AbstractEngine } from "../../Engines/abstractEngine";
-import type { BaseTexture } from "../../Materials/Textures/baseTexture";
-import type { SphericalPolynomial } from "../../Maths/sphericalPolynomial";
+import { type AbstractEngine } from "../../Engines/abstractEngine";
+import { type BaseTexture } from "../../Materials/Textures/baseTexture";
+import { type SphericalPolynomial } from "../../Maths/sphericalPolynomial";
 
 /**
  * Defines the source of the internal texture
@@ -72,6 +72,16 @@ export const enum InternalTextureSource {
      * Texture content is a depth texture
      */
     Depth,
+    /**
+     * Texture wraps an externally created graphics resource (WebGL handle, GPUTexture,
+     * native handle, etc.) supplied via wrap{WebGL,Native,WebGPU}Texture. On dispose,
+     * the wrapped resource is released along with the InternalTexture just like any
+     * other source. Consumers can repoint the wrapper at a fresh external handle
+     * (e.g., after context-loss / device-loss restore) via
+     * updateWrapped{WebGL,Native,WebGPU}Texture without losing references held by
+     * materials, render-target wrappers, particle systems, etc.
+     */
+    External,
 }
 
 /**
@@ -125,7 +135,7 @@ export class InternalTexture extends TextureSampler {
     /**
      * Gets the number of mip levels for this texture.
      * Note: This property has the correct value only if the texture was created through
-     * `createRawTexture` or `createRawTexture2DArray`.
+     * `createRawTexture`, `createRawTexture2DArray`, or (on WebGPU) `createRawTexture3D`.
      */
     public mipLevelCount: number = 1;
     /**
@@ -148,6 +158,8 @@ export class InternalTexture extends TextureSampler {
      * Observable called when the texture load is raising an error
      */
     public onErrorObservable = new Observable<Partial<{ message: string; exception: any }>>();
+    /** @internal */
+    public _loadError: Nullable<Partial<{ message: string; exception: any }>> = null;
     /**
      * If this callback is defined it will be called instead of the default _rebuild function
      */
@@ -218,6 +230,12 @@ export class InternalTexture extends TextureSampler {
     public _isDisabled: boolean = false;
     /** @internal */
     public _compression: Nullable<string> = null;
+    /**
+     * The compressed format of the texels last uploaded to the GPU, or null if they were uploaded uncompressed. Unlike
+     * _compression, which is kept to restore a lost context, it is recorded for every upload.
+     * @internal
+     */
+    public _uploadedCompressedFormat: Nullable<number> = null;
     /** @internal */
     public _sphericalPolynomial: Nullable<SphericalPolynomial> = null;
     /** @internal */
@@ -246,6 +264,8 @@ export class InternalTexture extends TextureSampler {
     public _lodTextureLow: Nullable<BaseTexture> = null;
     /** @internal */
     public _isRGBD: boolean = false;
+    /** @internal */
+    public _isPrefiltered: boolean = false;
 
     /** @internal */
     public _linearSpecularLOD: boolean = false;
@@ -327,6 +347,12 @@ export class InternalTexture extends TextureSampler {
      */
     public incrementReferences(): void {
         this._references++;
+    }
+
+    /** @internal */
+    public _setError(message?: string, exception?: any): void {
+        this._loadError = { message, exception };
+        this.onErrorObservable.notifyObservers(this._loadError);
     }
 
     /**
@@ -545,7 +571,9 @@ export class InternalTexture extends TextureSampler {
                     },
                     null,
                     this.format,
-                    this._extension
+                    this._extension,
+                    undefined,
+                    ArrayBuffer.isView(this._buffer) ? this._buffer : null
                 );
                 proxy._sphericalPolynomial = this._sphericalPolynomial;
                 return;
@@ -553,6 +581,13 @@ export class InternalTexture extends TextureSampler {
             case InternalTextureSource.DepthStencil:
             case InternalTextureSource.Depth: {
                 // Will be handled at the RenderTargetWrapper level
+                break;
+            }
+
+            case InternalTextureSource.External: {
+                // The underlying resource is owned by the host application; Babylon cannot rebuild it.
+                // The host re-supplies a fresh handle via updateWrappedWebGLTexture / updateWrappedNativeTexture /
+                // updateWrappedWebGPUTexture from its onContextRestoredObservable handler.
                 break;
             }
         }
@@ -567,6 +602,15 @@ export class InternalTexture extends TextureSampler {
         this._hardwareTexture?.setUsage(target._source, this.generateMipMaps, this.is2DArray, this.isCube, this.is3D, this.width, this.height, this.depth);
 
         target._hardwareTexture = this._hardwareTexture;
+        // The compressed format, if any, is that of the hardware texture
+        target._uploadedCompressedFormat = this._uploadedCompressedFormat;
+        // Refresh the target's uniqueId so that caches keyed by uniqueId (e.g. the
+        // WebGPU global bind-group cache) see the hardware texture as a new resource
+        // and rebuild GPU bind groups referencing it. Without this, callers that swap
+        // a raw GPU texture for a prefiltered one (e.g. HDR/PMREM prefiltering) would
+        // continue to receive stale GPUBindGroups that hold views over the now-destroyed
+        // source GPU texture, causing "Destroyed texture used in a submit" errors.
+        target._setUniqueId(InternalTexture._Counter++);
         if (swapAll) {
             target._isRGBD = this._isRGBD;
         }

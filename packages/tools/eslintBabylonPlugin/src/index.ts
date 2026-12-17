@@ -1,16 +1,16 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import type * as eslint from "eslint";
 import type * as ESTree from "estree";
-import type { ParserContext } from "@microsoft/tsdoc";
-import { TSDocConfiguration, TSDocParser, TextRange } from "@microsoft/tsdoc";
+import { type ParserContext, TSDocConfiguration, TSDocParser, TextRange } from "@microsoft/tsdoc";
 import * as tsdoc from "@microsoft/tsdoc";
-import type { TSDocConfigFile } from "@microsoft/tsdoc-config";
+import { type TSDocConfigFile } from "@microsoft/tsdoc-config";
 import * as ts from "typescript";
 import * as fs from "fs";
 import * as path from "path";
 
 // import { Debug } from "./Debug";
 import { ConfigCache } from "./ConfigCache";
+import { FindSideEffectsManifestRoot, SideEffectsManifestLoader, type SideEffectsPackageName } from "./SideEffectsManifest";
 
 const tsdocMessageIds: { [x: string]: string } = {};
 
@@ -33,6 +33,209 @@ interface IFoundComment {
     compilerNode: ts.Node;
     name: string;
     textRange: tsdoc.TextRange;
+}
+
+type TypeScriptExpressionWrapper = ESTree.BaseExpression & {
+    type: "TSAsExpression" | "TSTypeAssertion" | "TSSatisfiesExpression" | "TSNonNullExpression";
+    expression: PureAnnotationNode;
+};
+type PureAnnotationNode = ESTree.Node | TypeScriptExpressionWrapper;
+type PureAnnotationCallOrNewExpression = ESTree.SimpleCallExpression | ESTree.NewExpression;
+
+function createPureAnnotationVisitors(context: eslint.Rule.RuleContext, mode: "direct" | "nested"): eslint.Rule.RuleListener {
+    if (!context.filename.endsWith(".pure.ts")) {
+        return {};
+    }
+
+    const sourceCode = context.sourceCode;
+
+    function unwrapExpression(node: PureAnnotationNode | null | undefined): PureAnnotationNode | null | undefined {
+        if (node?.type === "TSAsExpression" || node?.type === "TSTypeAssertion" || node?.type === "TSSatisfiesExpression" || node?.type === "TSNonNullExpression") {
+            return unwrapExpression(node.expression);
+        }
+        return node;
+    }
+
+    function findDirectCallOrNew(node: PureAnnotationNode | null | undefined): PureAnnotationCallOrNewExpression | null {
+        const unwrappedNode = unwrapExpression(node);
+        return unwrappedNode?.type === "CallExpression" || unwrappedNode?.type === "NewExpression" ? unwrappedNode : null;
+    }
+
+    function hasPureAnnotation(node: PureAnnotationCallOrNewExpression): boolean {
+        const comments = sourceCode.getCommentsBefore(node);
+        if (comments.some((comment) => comment.type === "Block" && comment.value.trim() === "#__PURE__")) {
+            return true;
+        }
+        const previousToken = sourceCode.getTokenBefore(node, { includeComments: true });
+        return previousToken?.type === "Block" && previousToken.value?.trim() === "#__PURE__";
+    }
+
+    const safelyAutofixablePureConstructors = new Set([
+        "Map",
+        "Set",
+        "WeakMap",
+        "WeakSet",
+        "Color3",
+        "Color4",
+        "Matrix",
+        "Plane",
+        "Quaternion",
+        "Size",
+        "Vector2",
+        "Vector3",
+        "Vector4",
+        "Viewport",
+    ]);
+
+    function isSimplePureArgument(node: PureAnnotationNode | null | undefined): boolean {
+        const unwrappedNode = unwrapExpression(node);
+        if (!unwrappedNode) {
+            return true;
+        }
+        switch (unwrappedNode.type) {
+            case "Identifier":
+            case "Literal":
+            case "ThisExpression":
+                return true;
+            case "TemplateLiteral":
+                return unwrappedNode.expressions.length === 0;
+            case "UnaryExpression":
+                return unwrappedNode.operator !== "delete" && isSimplePureArgument(unwrappedNode.argument as PureAnnotationNode);
+            case "ArrayExpression":
+                return unwrappedNode.elements.every((element) => element !== null && element.type !== "SpreadElement" && isSimplePureArgument(element as PureAnnotationNode));
+            case "ObjectExpression":
+                return unwrappedNode.properties.every(
+                    (property) => property.type !== "SpreadElement" && !property.computed && isSimplePureArgument(property.value as PureAnnotationNode)
+                );
+            default:
+                return false;
+        }
+    }
+
+    function isSafelyAutofixablePureExpression(node: PureAnnotationCallOrNewExpression): boolean {
+        if (!node.arguments.every((argument) => isSimplePureArgument(argument as PureAnnotationNode))) {
+            return false;
+        }
+        if (node.type === "NewExpression") {
+            const callee = unwrapExpression(node.callee as PureAnnotationNode);
+            return callee?.type === "Identifier" && safelyAutofixablePureConstructors.has(callee.name);
+        }
+        const callee = unwrapExpression(node.callee as PureAnnotationNode);
+        return (
+            callee?.type === "MemberExpression" && !callee.computed && callee.object.type === "Identifier" && callee.object.name === "Math" && callee.property.type === "Identifier"
+        );
+    }
+
+    function report(node: PureAnnotationCallOrNewExpression): void {
+        if (hasPureAnnotation(node)) {
+            return;
+        }
+        const expression = sourceCode.getText(node);
+        const data = { expr: expression.length > 60 ? expression.slice(0, 57) + "..." : expression };
+        if (mode === "nested") {
+            context.report({ node, messageId: "nested-pure-review", data });
+            return;
+        }
+        context.report({
+            node,
+            messageId: "missing-pure-annotation",
+            data,
+            fix: isSafelyAutofixablePureExpression(node) ? (fixer) => fixer.insertTextBefore(node, "/*#__PURE__*/ ") : undefined,
+        });
+    }
+
+    function collectNestedExpressions(node: PureAnnotationNode | null | undefined): void {
+        if (!node) {
+            return;
+        }
+        if (node.type === "CallExpression" || node.type === "NewExpression") {
+            report(node);
+            // Keep this advisory bounded at the outermost call/new. Calls in its
+            // arguments may still have effects and are not classified by this rule.
+            return;
+        }
+        if (
+            node.type === "FunctionDeclaration" ||
+            node.type === "FunctionExpression" ||
+            node.type === "ArrowFunctionExpression" ||
+            node.type === "ClassDeclaration" ||
+            node.type === "ClassExpression"
+        ) {
+            return;
+        }
+        for (const [key, value] of Object.entries(node as unknown as Record<string, unknown>)) {
+            if (key === "parent" || key === "range" || key === "loc" || key === "tokens" || key === "comments") {
+                continue;
+            }
+            for (const child of Array.isArray(value) ? value : [value]) {
+                if (child && typeof child === "object" && "type" in child) {
+                    collectNestedExpressions(child as PureAnnotationNode);
+                }
+            }
+        }
+    }
+
+    function isExecutedAtModuleScope(node: ESTree.Node): boolean {
+        const ancestors = sourceCode.getAncestors ? sourceCode.getAncestors(node) : (context as any).getAncestors();
+        return !ancestors.some((ancestor: ESTree.Node & { static?: boolean }) => {
+            return (
+                ancestor.type === "FunctionDeclaration" ||
+                ancestor.type === "FunctionExpression" ||
+                ancestor.type === "ArrowFunctionExpression" ||
+                ancestor.type === "MethodDefinition" ||
+                (ancestor.type === "PropertyDefinition" && !ancestor.static)
+            );
+        });
+    }
+
+    function checkNestedRoot(node: PureAnnotationNode | null | undefined, coveredByDirectRule: boolean): void {
+        if (coveredByDirectRule && findDirectCallOrNew(node)) {
+            return;
+        }
+        collectNestedExpressions(node);
+    }
+
+    if (mode === "direct") {
+        return {
+            "PropertyDefinition[static=true]"(node: any) {
+                const callOrNew = findDirectCallOrNew(node.value);
+                if (callOrNew) {
+                    report(callOrNew);
+                }
+            },
+            "Program > VariableDeclaration > VariableDeclarator"(node: any) {
+                const callOrNew = findDirectCallOrNew(node.init);
+                if (callOrNew) {
+                    report(callOrNew);
+                }
+            },
+            "Program > ExpressionStatement"(node: any) {
+                const callOrNew = findDirectCallOrNew(node.expression);
+                if (callOrNew) {
+                    report(callOrNew);
+                }
+            },
+        };
+    }
+
+    return {
+        "PropertyDefinition[static=true]"(node: any) {
+            if (isExecutedAtModuleScope(node)) {
+                checkNestedRoot(node.value, true);
+            }
+        },
+        VariableDeclarator(node: any) {
+            if (isExecutedAtModuleScope(node)) {
+                const declaration = node.parent;
+                checkNestedRoot(node.init, declaration?.type === "VariableDeclaration" && declaration.parent?.type === "Program");
+            }
+        },
+        ExpressionStatement(node: any) {
+            if (isExecutedAtModuleScope(node)) {
+                checkNestedRoot(node.expression, node.parent?.type === "Program");
+            }
+        },
+    };
 }
 
 function isDeclarationKind(kind: ts.SyntaxKind): boolean {
@@ -183,7 +386,7 @@ function shouldUsePathMapping(projectRoot: string, importPath: string, filename:
         for (const [pathKey, pathValues] of Object.entries(paths)) {
             for (const pathValue of pathValues) {
                 // Convert tsconfig path to absolute path
-                const absolutePackageRoot = path.resolve(projectRoot, baseUrl, pathValue).replace("*", "");
+                const absolutePackageRoot = path.resolve(projectRoot, baseUrl, pathValue).replaceAll("*", "");
 
                 // Check if the resolved import matches this path mapping
                 if (filename.startsWith(absolutePackageRoot)) {
@@ -211,7 +414,7 @@ function shouldUsePathMapping(projectRoot: string, importPath: string, filename:
         const relativePart = path.relative(importPathInfo.absolutePackageRoot, resolvedImportPath);
 
         const suggestedImport = importPathInfo.pathKey
-            .replace("*", relativePart)
+            .replaceAll("*", relativePart)
             .replace(/\\/g, "/") // Normalize to forward slashes
             .replace(/\.(ts|tsx)$/, ""); // Remove extension
 
@@ -573,6 +776,12 @@ const plugin: IPlugin = {
                             return;
                         }
 
+                        // Skip imports where all specifiers are inline type imports (e.g. import { type Foo } from "...")
+                        // These are also erased during compilation and won't cause .js extension issues
+                        if (node.specifiers.length > 0 && node.specifiers.every((s) => s.type === "ImportSpecifier" && (s as any).importKind === "type")) {
+                            return;
+                        }
+
                         const importPath = node.source.value as string;
 
                         // Relative imports
@@ -610,99 +819,83 @@ const plugin: IPlugin = {
                 };
             },
         },
-        "no-downlevel-iteration": {
+        "no-inner-html": {
             meta: {
                 type: "problem",
-                docs: {
-                    description: "Disallow for...of loops and spread syntax on non-array iterables that break in the UMD build (ES5 target) without --downlevelIteration",
-                },
+                schema: [],
                 messages: {
-                    forOfNonArray:
-                        'for...of over a non-array iterable ({{typeName}}) will not work in the UMD build (ES5 target) without --downlevelIteration. Convert to an array first, e.g. "for (const x of Array.from(iterable))".',
-                    spreadNonArray:
-                        'Spreading a non-array iterable ({{typeName}}) will not work in the UMD build (ES5 target) without --downlevelIteration. Convert to an array first, e.g. "[...Array.from(iterable)]".',
+                    useDomApis: "Use DOM APIs such as textContent or replaceChildren() instead of innerHTML.",
                 },
             },
             create(context: eslint.Rule.RuleContext) {
-                // Access type-checker from typescript-eslint parser services
-                const parserServices = (context.sourceCode as any).parserServices;
-                if (!parserServices?.esTreeNodeToTSNodeMap || !parserServices?.program) {
-                    return {};
-                }
-
-                const checker: ts.TypeChecker = parserServices.program.getTypeChecker();
-
-                function isSafeForDownlevelIteration(type: ts.Type): boolean {
-                    // any/unknown - can't determine, assume safe
-                    if (type.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
-                        return true;
-                    }
-
-                    // String types - downlevel for-of uses index access which works (surrogate pairs aside)
-                    if (type.getFlags() & ts.TypeFlags.StringLike) {
-                        return true;
-                    }
-
-                    // Array types (Array<T>, T[], ReadonlyArray<T>)
-                    if (checker.isArrayType(type)) {
-                        return true;
-                    }
-
-                    // Tuple types ([T, U, ...])
-                    if (checker.isTupleType(type)) {
-                        return true;
-                    }
-
-                    // Union types - all members must be safe
-                    if (type.isUnion()) {
-                        return type.types.every((t) => isSafeForDownlevelIteration(t));
-                    }
-
-                    // Intersection types - if any member is safe, the whole type is safe
-                    if (type.isIntersection()) {
-                        return type.types.some((t) => isSafeForDownlevelIteration(t));
-                    }
-
-                    // Types with numeric index signature + length (covers TypedArrays, NodeList, HTMLCollection, arguments)
-                    // The downlevel for-of emit uses .length and [i] which works for these
-                    const numberIndexType = type.getNumberIndexType();
-                    if (numberIndexType && type.getProperty("length")) {
-                        return true;
-                    }
-
-                    return false;
-                }
-
-                function checkExpression(esTreeNode: ESTree.Expression, messageId: string) {
-                    try {
-                        const tsNode = parserServices.esTreeNodeToTSNodeMap.get(esTreeNode);
-                        if (!tsNode) {
-                            return;
+                return {
+                    MemberExpression(node: ESTree.MemberExpression) {
+                        const { computed, property } = node;
+                        const matches = computed
+                            ? (property.type === "Literal" && property.value === "innerHTML") ||
+                              (property.type === "TemplateLiteral" && property.expressions.length === 0 && property.quasis[0].value.cooked === "innerHTML")
+                            : property.type === "Identifier" && property.name === "innerHTML";
+                        if (matches) {
+                            context.report({ node: property, messageId: "useDomApis" });
                         }
+                    },
+                };
+            },
+        },
+        "no-super-in-accessor": {
+            meta: {
+                type: "problem",
+                docs: {
+                    description:
+                        "Disallow super.<member> property access inside a get/set accessor. Babylon Native downlevels the UMD bundle to ES5, where TypeScript can mis-compile `super` access inside a decorated accessor to `undefined`. Use a private backing field instead.",
+                },
+                messages: {
+                    superInAccessor:
+                        "super.{{member}} inside a get/set accessor can mis-compile to `undefined` when the UMD bundle is downleveled to ES5 for Babylon Native, even though it works in dev/ESM. Use a private backing field instead (see TargetCamera._targetInertia).",
+                },
+            },
+            create(context: eslint.Rule.RuleContext) {
+                const sourceCode = context.sourceCode;
 
-                        const type = checker.getTypeAtLocation(tsNode);
-                        if (!isSafeForDownlevelIteration(type)) {
-                            context.report({
-                                node: esTreeNode,
-                                messageId,
-                                data: {
-                                    typeName: checker.typeToString(type),
-                                },
-                            });
-                        }
-                    } catch {
-                        // If type checking fails for any reason, don't report
-                    }
+                function isAccessorValue(fnNode: ESTree.Node, parent: ESTree.Node | undefined): boolean {
+                    return (
+                        !!parent &&
+                        (parent.type === "MethodDefinition" || parent.type === "Property") &&
+                        ((parent as any).kind === "get" || (parent as any).kind === "set") &&
+                        (parent as any).value === fnNode
+                    );
                 }
 
                 return {
-                    ForOfStatement(node: ESTree.ForOfStatement & eslint.Rule.NodeParentExtension) {
-                        checkExpression(node.right, "forOfNonArray");
-                    },
-                    SpreadElement(node: ESTree.SpreadElement & eslint.Rule.NodeParentExtension) {
-                        const parent = (node as any).parent;
-                        if (parent?.type === "ArrayExpression" || parent?.type === "CallExpression" || parent?.type === "NewExpression") {
-                            checkExpression(node.argument, "spreadNonArray");
+                    MemberExpression(node: ESTree.MemberExpression & eslint.Rule.NodeParentExtension) {
+                        if (node.object.type !== "Super") {
+                            return;
+                        }
+                        // Allow super method calls: `super.foo(...)` are emitted differently and are not affected.
+                        const parent = (node as any).parent as ESTree.Node | undefined;
+                        if (parent && parent.type === "CallExpression" && (parent as ESTree.CallExpression).callee === (node as ESTree.Node)) {
+                            return;
+                        }
+
+                        const ancestors = sourceCode.getAncestors ? sourceCode.getAncestors(node) : (context as any).getAncestors();
+                        // Walk nearest -> farthest. Arrow functions are transparent to `super`, so skip them
+                        // and stop at the first `super`-binding (non-arrow) function: if that function is the
+                        // value of a get/set accessor, this `super` access is the risky pattern.
+                        for (let i = ancestors.length - 1; i >= 0; i--) {
+                            const a = ancestors[i] as ESTree.Node;
+                            if (a.type === "ArrowFunctionExpression") {
+                                continue;
+                            }
+                            if (a.type === "FunctionExpression" || a.type === "FunctionDeclaration") {
+                                if (isAccessorValue(a, ancestors[i - 1] as ESTree.Node | undefined)) {
+                                    context.report({
+                                        node,
+                                        messageId: "superInAccessor",
+                                        data: { member: node.computed ? "[…]" : ((node.property as ESTree.Identifier).name ?? "<member>") },
+                                    });
+                                }
+                                return;
+                            }
                         }
                     },
                 };
@@ -719,9 +912,206 @@ const plugin: IPlugin = {
                         "Unless this is a temporary context, context.save() must be called before this._applyStates(context). Remember to also call context.restore() at the appropriate location to restore the canvas state.",
                 },
             },
-            create(context) {
+            create(context: eslint.Rule.RuleContext) {
+                type BalanceSet = Set<number>;
+
+                const isFunctionNode = (node: ESTree.Node): node is ESTree.FunctionDeclaration | ESTree.FunctionExpression | ESTree.ArrowFunctionExpression =>
+                    node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression";
+
+                const containsNode = (container: ESTree.Node, target: ESTree.Node): boolean =>
+                    !!container.range && !!target.range && container.range[0] <= target.range[0] && container.range[1] >= target.range[1];
+
+                function getContextOperation(node: ESTree.Node | null | undefined, contextName: string): "save" | "restore" | null {
+                    if (
+                        node?.type !== "CallExpression" ||
+                        node.callee.type !== "MemberExpression" ||
+                        node.callee.computed ||
+                        node.callee.object.type !== "Identifier" ||
+                        node.callee.object.name !== contextName ||
+                        node.callee.property.type !== "Identifier"
+                    ) {
+                        return null;
+                    }
+                    return node.callee.property.name === "save" || node.callee.property.name === "restore" ? node.callee.property.name : null;
+                }
+
+                function applyOperation(balances: BalanceSet, operation: "save" | "restore"): BalanceSet {
+                    return new Set(
+                        [...balances].map((balance) => {
+                            if (operation === "save") {
+                                return Math.min(balance + 1, 32);
+                            }
+                            return Math.max(balance - 1, 0);
+                        })
+                    );
+                }
+
+                function transferExpression(expression: ESTree.Expression, contextName: string, balances: BalanceSet): BalanceSet {
+                    const operation = getContextOperation(expression, contextName);
+                    if (operation) {
+                        return applyOperation(balances, operation);
+                    }
+                    if (expression.type === "SequenceExpression") {
+                        return expression.expressions.reduce((current, child) => transferExpression(child, contextName, current), balances);
+                    }
+                    if (expression.type === "LogicalExpression") {
+                        const afterLeft = transferExpression(expression.left, contextName, balances);
+                        return new Set([...afterLeft, ...transferExpression(expression.right, contextName, new Set(afterLeft))]);
+                    }
+                    if (expression.type === "ConditionalExpression") {
+                        const afterTest = transferExpression(expression.test, contextName, balances);
+                        return new Set([
+                            ...transferExpression(expression.consequent, contextName, new Set(afterTest)),
+                            ...transferExpression(expression.alternate, contextName, new Set(afterTest)),
+                        ]);
+                    }
+                    return containsContextRestore(expression, contextName) ? new Set([...balances, 0]) : balances;
+                }
+
+                function containsContextRestore(node: ESTree.Node, contextName: string): boolean {
+                    if (getContextOperation(node, contextName) === "restore") {
+                        return true;
+                    }
+                    if (isFunctionNode(node)) {
+                        return false;
+                    }
+                    for (const [key, value] of Object.entries(node as unknown as Record<string, unknown>)) {
+                        if (key === "parent" || key === "range" || key === "loc") {
+                            continue;
+                        }
+                        for (const child of Array.isArray(value) ? value : [value]) {
+                            if (child && typeof child === "object" && "type" in child && containsContextRestore(child as ESTree.Node, contextName)) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+
+                function transferStatement(statement: ESTree.Statement, contextName: string, balances: BalanceSet): BalanceSet {
+                    switch (statement.type) {
+                        case "ExpressionStatement":
+                            return transferExpression(statement.expression, contextName, balances);
+                        case "BlockStatement":
+                            return statement.body.reduce((current, child) => transferStatement(child, contextName, current), balances);
+                        case "IfStatement": {
+                            const afterTest = transferExpression(statement.test, contextName, balances);
+                            const consequent = transferStatement(statement.consequent, contextName, new Set(afterTest));
+                            const alternate = statement.alternate ? transferStatement(statement.alternate, contextName, new Set(afterTest)) : new Set(afterTest);
+                            return new Set([...consequent, ...alternate]);
+                        }
+                        case "TryStatement": {
+                            const successful = transferStatement(statement.block, contextName, new Set(balances));
+                            const attempted = statement.handler ? transferStatement(statement.handler.body, contextName, new Set(balances)) : new Set<never>();
+                            const combined = new Set([...successful, ...attempted]);
+                            if (statement.handler && containsContextRestore(statement.block, contextName)) {
+                                combined.add(0);
+                            }
+                            return statement.finalizer ? transferStatement(statement.finalizer, contextName, combined) : combined;
+                        }
+                        case "DoWhileStatement":
+                        case "ForStatement":
+                        case "ForInStatement":
+                        case "ForOfStatement":
+                        case "WhileStatement": {
+                            // Repeated restores can exhaust any finite number of saves.
+                            return containsContextRestore(statement, contextName) ? new Set([...balances, 0]) : balances;
+                        }
+                        case "SwitchStatement": {
+                            const outcomes = new Set(balances);
+                            for (const switchCase of statement.cases) {
+                                const caseOutcome = switchCase.consequent.reduce((current, child) => transferStatement(child, contextName, current), new Set(balances));
+                                caseOutcome.forEach((balance) => outcomes.add(balance));
+                            }
+                            return outcomes;
+                        }
+                        case "ReturnStatement":
+                        case "ThrowStatement":
+                            return new Set();
+                        case "FunctionDeclaration":
+                            return balances;
+                        default:
+                            return balances;
+                    }
+                }
+
+                function balancesBeforeTarget(container: ESTree.Node, target: ESTree.Node, contextName: string, balances: BalanceSet): BalanceSet {
+                    if (container === target) {
+                        return balances;
+                    }
+                    if (container.type === "BlockStatement") {
+                        let current = balances;
+                        for (const statement of container.body) {
+                            if (containsNode(statement, target)) {
+                                return balancesBeforeTarget(statement, target, contextName, current);
+                            }
+                            current = transferStatement(statement, contextName, current);
+                        }
+                        return current;
+                    }
+                    if (container.type === "IfStatement") {
+                        const afterTest = transferExpression(container.test, contextName, balances);
+                        if (containsNode(container.consequent, target)) {
+                            return balancesBeforeTarget(container.consequent, target, contextName, afterTest);
+                        }
+                        if (container.alternate && containsNode(container.alternate, target)) {
+                            return balancesBeforeTarget(container.alternate, target, contextName, afterTest);
+                        }
+                    }
+                    if (
+                        container.type === "ForStatement" ||
+                        container.type === "ForInStatement" ||
+                        container.type === "ForOfStatement" ||
+                        container.type === "WhileStatement" ||
+                        container.type === "DoWhileStatement"
+                    ) {
+                        if (containsNode(container.body, target)) {
+                            const loopEntryBalances = containsContextRestore(container.body, contextName) ? new Set([...balances, 0]) : balances;
+                            return balancesBeforeTarget(container.body, target, contextName, loopEntryBalances);
+                        }
+                    }
+                    if (container.type === "SequenceExpression") {
+                        let current = balances;
+                        for (const expression of container.expressions) {
+                            if (containsNode(expression, target)) {
+                                return balancesBeforeTarget(expression, target, contextName, current);
+                            }
+                            current = transferExpression(expression, contextName, current);
+                        }
+                        return current;
+                    }
+                    if (container.type === "TryStatement") {
+                        if (containsNode(container.block, target)) {
+                            return balancesBeforeTarget(container.block, target, contextName, balances);
+                        }
+                        if (container.handler && containsNode(container.handler.body, target)) {
+                            return balancesBeforeTarget(container.handler.body, target, contextName, balances);
+                        }
+                        if (container.finalizer && containsNode(container.finalizer, target)) {
+                            return balancesBeforeTarget(container.finalizer, target, contextName, balances);
+                        }
+                    }
+
+                    for (const [key, value] of Object.entries(container as unknown as Record<string, unknown>)) {
+                        if (key === "parent" || key === "range" || key === "loc" || key === "tokens" || key === "comments") {
+                            continue;
+                        }
+                        const children = Array.isArray(value) ? value : [value];
+                        for (const child of children) {
+                            if (!child || typeof child !== "object" || !("type" in child)) {
+                                continue;
+                            }
+                            const childNode = child as ESTree.Node;
+                            if (!isFunctionNode(childNode) && containsNode(childNode, target)) {
+                                return balancesBeforeTarget(childNode, target, contextName, balances);
+                            }
+                        }
+                    }
+                    return balances;
+                }
+
                 return {
-                    CallExpression(node) {
+                    CallExpression(node: ESTree.CallExpression & eslint.Rule.NodeParentExtension) {
                         // Check if this is a call to this._applyStates(context)
                         if (
                             node.callee.type === "MemberExpression" &&
@@ -734,106 +1124,24 @@ const plugin: IPlugin = {
                             const contextParam = (node.arguments[0] as ESTree.Identifier).name;
 
                             // Find the containing function/method
-                            let currentNode: any = node.parent;
-                            let functionNode: ESTree.Node | null = null;
+                            let currentNode: ESTree.Node | undefined = node.parent;
+                            let functionBody: ESTree.BlockStatement | null = null;
 
                             while (currentNode) {
-                                if (
-                                    currentNode.type === "FunctionDeclaration" ||
-                                    currentNode.type === "FunctionExpression" ||
-                                    currentNode.type === "ArrowFunctionExpression" ||
-                                    currentNode.type === "MethodDefinition"
-                                ) {
-                                    functionNode = currentNode;
+                                if (isFunctionNode(currentNode)) {
+                                    const body = currentNode.body;
+                                    functionBody = body.type === "BlockStatement" ? body : null;
                                     break;
                                 }
-                                currentNode = currentNode.parent;
+                                currentNode = (currentNode as ESTree.Node & eslint.Rule.NodeParentExtension).parent;
                             }
 
-                            if (!functionNode) {
+                            if (!functionBody || !node.range) {
                                 return;
                             }
 
-                            // Get the function body
-                            let functionBody: ESTree.BlockStatement | null = null;
-                            if (functionNode.type === "MethodDefinition") {
-                                const methodDef = functionNode as ESTree.MethodDefinition;
-                                if (methodDef.value.type === "FunctionExpression") {
-                                    functionBody = methodDef.value.body;
-                                }
-                            } else if (functionNode.type === "ArrowFunctionExpression") {
-                                const arrowFunc = functionNode as ESTree.ArrowFunctionExpression;
-                                functionBody = arrowFunc.body.type === "BlockStatement" ? arrowFunc.body : null;
-                            } else if (functionNode.type === "FunctionDeclaration" || functionNode.type === "FunctionExpression") {
-                                const func = functionNode as ESTree.FunctionDeclaration | ESTree.FunctionExpression;
-                                functionBody = func.body;
-                            }
-
-                            if (!functionBody || functionBody.type !== "BlockStatement" || !node.range) {
-                                return;
-                            }
-
-                            // Look for context.save() call before this._applyStates call
-                            const applyStatesPosition = node.range[0];
-                            let contextSaveFound = false;
-
-                            // Check all statements in the function body
-                            const checkForContextSave = (statements: ESTree.Statement[]): void => {
-                                for (const statement of statements) {
-                                    if (statement.range && statement.range[1] >= applyStatesPosition) {
-                                        // We've reached or passed the _applyStates call
-                                        break;
-                                    }
-
-                                    // Check if this statement contains context.save()
-                                    if (hasContextSaveCall(statement, contextParam)) {
-                                        contextSaveFound = true;
-                                        break;
-                                    }
-                                }
-                            };
-
-                            const hasContextSaveCall = (node: any, contextParam: string): boolean => {
-                                if (!node) {
-                                    return false;
-                                }
-
-                                if (node.type === "ExpressionStatement" && node.expression.type === "CallExpression") {
-                                    const callExpr = node.expression;
-                                    if (
-                                        callExpr.callee.type === "MemberExpression" &&
-                                        callExpr.callee.object.type === "Identifier" &&
-                                        callExpr.callee.object.name === contextParam &&
-                                        callExpr.callee.property.type === "Identifier" &&
-                                        callExpr.callee.property.name === "save"
-                                    ) {
-                                        return true;
-                                    }
-                                }
-
-                                // Recursively check child nodes
-                                for (const key in node) {
-                                    if (key === "parent" || key === "range" || key === "loc") {
-                                        continue;
-                                    }
-                                    const child = node[key];
-                                    if (Array.isArray(child)) {
-                                        for (const item of child) {
-                                            if (item && typeof item === "object" && hasContextSaveCall(item, contextParam)) {
-                                                return true;
-                                            }
-                                        }
-                                    } else if (child && typeof child === "object" && hasContextSaveCall(child, contextParam)) {
-                                        return true;
-                                    }
-                                }
-
-                                return false;
-                            };
-
-                            checkForContextSave(functionBody.body);
-
-                            if (!contextSaveFound) {
+                            const balances = balancesBeforeTarget(functionBody, node, contextParam, new Set([0]));
+                            if (balances.size === 0 || [...balances].some((balance) => balance === 0)) {
                                 context.report({
                                     node,
                                     messageId: "missingSave",
@@ -844,7 +1152,366 @@ const plugin: IPlugin = {
                 };
             },
         },
+
+        /**
+         * Require `#__PURE__` annotations on top-level call / new expressions
+         * and static field initializers inside `.pure.ts` files.
+         *
+         * These annotations tell bundlers (Rollup, Webpack) that the call has no
+         * side effects and can be tree-shaken when the result is unused.
+         */
+        "require-pure-annotation": {
+            meta: {
+                type: "problem",
+                fixable: "code",
+                docs: {
+                    description: "Require /*#__PURE__*/ on call/new expressions at module scope in .pure.ts files",
+                },
+                messages: {
+                    "missing-pure-annotation":
+                        "Call/new expression in a .pure.ts file must be annotated with /*#__PURE__*/. " + "Without it, bundlers cannot tree-shake this code. Expression: {{expr}}",
+                },
+            },
+            create(context: eslint.Rule.RuleContext) {
+                return createPureAnnotationVisitors(context, "direct");
+            },
+        },
+        "require-nested-pure-annotation": {
+            meta: {
+                type: "suggestion",
+                docs: {
+                    description: "Review nested call/new expressions executed during module initialization in .pure.ts files",
+                },
+                messages: {
+                    "nested-pure-review":
+                        "Nested module-initializer expression requires review for side effects. Add /*#__PURE__*/ only when the call/constructor and its evaluated inputs are known to be side-effect-free. Expression: {{expr}}",
+                },
+            },
+            create(context: eslint.Rule.RuleContext) {
+                return createPureAnnotationVisitors(context, "nested");
+            },
+        },
+
+        /**
+         * Disallow side-effect (bare) imports in `.pure.ts` files and ensure
+         * barrel `pure.ts` files only re-export from safe (pure) sources.
+         *
+         * `.pure.ts` files should be completely free of runtime side effects.
+         * Bare imports like `import "some/module"` exist solely for their side
+         * effects (prototype augmentation, shader registration, etc.) and defeat
+         * the purpose of the pure split.
+         *
+         * Barrel `pure.ts` files should only re-export from modules that are
+         * side-effect-free according to the manifest (or by naming convention).
+         */
+        "no-side-effect-imports-in-pure": {
+            meta: {
+                type: "problem",
+                docs: {
+                    description: "Disallow side-effect imports in .pure.ts files",
+                    recommended: false,
+                },
+                messages: {
+                    bareImport:
+                        'Bare import "{{source}}" introduces side effects in a .pure.ts file. ' + "Move it to the non-pure counterpart or guard with an eslint-disable comment.",
+                    unsafeBarrelReExport: 'Import or re-export from "{{source}}" in a pure file pulls in a module with side effects. ' + "Only reference side-effect-free modules.",
+                    unsafeDynamicImport: 'Dynamic import from "{{source}}" in a .pure.ts file selects a side-effect wrapper. ' + "Import from the .pure counterpart instead.",
+                    unsafeValueImport:
+                        'Import from "{{source}}" in a .pure.ts file pulls in a module with side effects. ' +
+                        "Import from the .pure counterpart instead, or use a type-only import.",
+                },
+                schema: [],
+            },
+            create(context: eslint.Rule.RuleContext) {
+                const filename = (context as unknown as any).filename ?? (context as unknown as any).getFilename?.() ?? "";
+
+                // Only applies to files ending in .pure.ts or named pure.ts
+                const isPureFile = /\.pure\.[tj]sx?$/.test(filename) || /[/\\]pure\.[tj]sx?$/.test(filename);
+                if (!isPureFile) {
+                    return {};
+                }
+
+                const isBarrelPure = /[/\\]pure\.[tj]sx?$/.test(filename);
+
+                type BabylonPackageName = "core" | "gui" | "loaders" | "serializers";
+                type ResolvedImport = {
+                    packageName: BabylonPackageName;
+                    relativePath: string;
+                };
+
+                const packageNames = new Set<BabylonPackageName>(["core", "gui", "loaders", "serializers"]);
+
+                /**
+                 * Resolve an import source to its package and manifest-relative path.
+                 * @param source - The import specifier to resolve.
+                 * @returns The resolved package/path, or null for external imports.
+                 */
+                function resolveImport(source: string): ResolvedImport | null {
+                    let packageName: BabylonPackageName;
+                    let relativePath: string;
+                    if (source.startsWith(".")) {
+                        const resolved = path.resolve(path.dirname(filename), source).replace(/\\/g, "/");
+                        const match = /\/packages\/dev\/(core|gui|loaders|serializers)\/src\/(.+)$/.exec(resolved);
+                        if (!match || !packageNames.has(match[1] as BabylonPackageName)) {
+                            return null;
+                        }
+                        packageName = match[1] as BabylonPackageName;
+                        relativePath = match[2];
+                    } else {
+                        const match = /^(?:@babylonjs\/)?(core|gui|loaders|serializers)(?:\/(.*))?$/.exec(source);
+                        if (!match || !packageNames.has(match[1] as BabylonPackageName)) {
+                            return null;
+                        }
+                        packageName = match[1] as BabylonPackageName;
+                        relativePath = match[2] || "index";
+                    }
+
+                    relativePath = relativePath.replace(/\\/g, "/").replace(/\.(?:js|mjs|ts|tsx)$/, "");
+                    return { packageName, relativePath };
+                }
+
+                function isManifestSideEffect(resolvedImport: ResolvedImport): boolean | null {
+                    const manifest = loadSideEffectsSet(resolvedImport.packageName);
+                    if (!manifest.available) {
+                        return null;
+                    }
+                    return [".ts", ".tsx", "/index.ts"].some((extension) => manifest.files.has(resolvedImport.relativePath + extension));
+                }
+
+                /**
+                 * Check whether an import source is known to have side effects
+                 * according to the manifest.  Falls back to naming-convention
+                 * heuristics when the manifest is unavailable.
+                 * @param source - The import specifier to check.
+                 * @returns True if the source has side effects.
+                 */
+                function hasSideEffects(source: string): boolean {
+                    const resolvedImport = resolveImport(source);
+                    if (!resolvedImport) {
+                        return false;
+                    }
+                    const manifestResult = isManifestSideEffect(resolvedImport);
+                    if (manifestResult !== null) {
+                        return manifestResult;
+                    }
+                    // Fallback: naming-convention check (inverse — safe sources)
+                    return !isSafeSourceByName(source);
+                }
+
+                function isSafeSourceByName(source: string): boolean {
+                    return (
+                        /\.pure$/.test(source) ||
+                        /\.functions$/.test(source) ||
+                        /[/\\]pure$/.test(source) ||
+                        /ThinMaths[/\\]/.test(source) ||
+                        /math\.constants$/.test(source) ||
+                        /math\.like$/.test(source) ||
+                        /[/\\]types$/.test(source) ||
+                        /arrayTools$/.test(source) ||
+                        /[/\\]tensor$/.test(source)
+                    );
+                }
+
+                function hasPureCounterpart(source: string): boolean {
+                    const normalizedSource = source.replace(/\.(?:js|mjs|ts|tsx)$/, "");
+                    if (normalizedSource.endsWith(".pure")) {
+                        return false;
+                    }
+
+                    let resolved: string;
+                    if (normalizedSource.startsWith(".")) {
+                        resolved = path.resolve(path.dirname(filename), normalizedSource);
+                    } else {
+                        const packageImport = /^(?:@babylonjs\/)?(core|gui|loaders|serializers)(?:\/(.*))?$/.exec(normalizedSource);
+                        if (!packageImport) {
+                            return false;
+                        }
+
+                        const packagesMatch = /[/\\]packages[/\\]dev[/\\]/.exec(filename);
+                        if (!packagesMatch) {
+                            return false;
+                        }
+
+                        const repoRoot = filename.substring(0, packagesMatch.index);
+                        resolved = path.join(repoRoot, "packages", "dev", packageImport[1], "src", packageImport[2] || "index");
+                    }
+
+                    return fs.existsSync(`${resolved}.pure.ts`) || fs.existsSync(`${resolved}.pure.tsx`);
+                }
+
+                return {
+                    // Bare imports: import "foo"
+                    ImportDeclaration(node: any) {
+                        // import type { ... } from "..." — always safe
+                        if (node.importKind === "type") {
+                            return;
+                        }
+
+                        const source: string = node.source?.value ?? "";
+
+                        // Bare import (no specifiers) — always a side-effect import
+                        if (node.specifiers.length === 0) {
+                            context.report({
+                                node,
+                                messageId: "bareImport",
+                                data: { source },
+                            });
+                            return;
+                        }
+
+                        // Check that value imports come from side-effect-free sources
+                        if (hasSideEffects(source)) {
+                            // Check if ALL specifiers are type-only
+                            const allTypeOnly = node.specifiers.every((s: any) => s.importKind === "type");
+                            if (!allTypeOnly) {
+                                context.report({
+                                    node,
+                                    messageId: isBarrelPure ? "unsafeBarrelReExport" : "unsafeValueImport",
+                                    data: { source },
+                                });
+                            }
+                        }
+                    },
+
+                    // Re-exports: export * from "foo", export { x } from "foo"
+                    ExportNamedDeclaration(node: any) {
+                        if (!node.source) {
+                            return;
+                        }
+                        // export type { ... } from "..." — always safe
+                        if (node.exportKind === "type") {
+                            return;
+                        }
+                        const source: string = node.source.value ?? "";
+                        if (hasSideEffects(source)) {
+                            const allTypeOnly = node.specifiers.length > 0 && node.specifiers.every((s: any) => s.exportKind === "type");
+                            if (!allTypeOnly) {
+                                context.report({
+                                    node,
+                                    messageId: "unsafeBarrelReExport",
+                                    data: { source },
+                                });
+                            }
+                        }
+                    },
+
+                    ExportAllDeclaration(node: any) {
+                        if (!node.source) {
+                            return;
+                        }
+                        if (node.exportKind === "type") {
+                            return;
+                        }
+                        const source: string = node.source.value ?? "";
+                        if (hasSideEffects(source)) {
+                            context.report({
+                                node,
+                                messageId: "unsafeBarrelReExport",
+                                data: { source },
+                            });
+                        }
+                    },
+
+                    ImportExpression(node: any) {
+                        const source = typeof node.source?.value === "string" ? node.source.value : undefined;
+                        if (source && hasPureCounterpart(source)) {
+                            context.report({
+                                node,
+                                messageId: "unsafeDynamicImport",
+                                data: { source },
+                            });
+                        }
+                    },
+                };
+            },
+        },
+        "consistent-type-specifier-style": {
+            meta: {
+                type: "suggestion",
+                docs: {
+                    description: "Enforce inline type specifiers (import { type A }) over top-level type-only named imports (import type { A })",
+                },
+                fixable: "code",
+                schema: [],
+                messages: {
+                    preferInline: "Prefer using inline type specifiers instead of a top-level type-only import.",
+                },
+            },
+            create: (context: eslint.Rule.RuleContext) => {
+                return {
+                    ImportDeclaration(node: ESTree.ImportDeclaration) {
+                        const specifiers = node.specifiers;
+                        // Default and namespace type imports cannot be written inline.
+                        if ((node as any).importKind !== "type" || specifiers.length === 0 || specifiers.some((specifier) => specifier.type !== "ImportSpecifier")) {
+                            return;
+                        }
+                        context.report({
+                            node,
+                            messageId: "preferInline",
+                            fix: (fixer) => {
+                                const sourceCode = context.sourceCode;
+                                const typeToken = sourceCode.getFirstToken(node, { skip: 1 })!;
+                                // Remove only `type` and the whitespace after it, keeping any comment that follows.
+                                const next = sourceCode.getTokenAfter(typeToken, { includeComments: true })!;
+                                const fixes = [fixer.removeRange([typeToken.range![0], next.range![0]])];
+                                for (const specifier of specifiers) {
+                                    fixes.push(fixer.insertTextBefore(specifier, "type "));
+                                }
+                                return fixes;
+                            },
+                        });
+                    },
+                };
+            },
+        },
+        "no-then": {
+            meta: {
+                type: "suggestion",
+                docs: {
+                    description: "Enforce using async/await syntax over Promise.then() and Promise.catch()",
+                },
+                schema: [],
+                messages: {
+                    preferAsyncAwait: "Prefer async/await to Promise.{{method}}()",
+                },
+            },
+            create: (context: eslint.Rule.RuleContext) => {
+                return {
+                    MemberExpression(node: ESTree.MemberExpression) {
+                        const property = node.property;
+                        if (property.type === "Identifier" && (property.name === "then" || property.name === "catch")) {
+                            context.report({
+                                node: property,
+                                messageId: "preferAsyncAwait",
+                                data: { method: property.name },
+                            });
+                        }
+                    },
+                };
+            },
+        },
     },
 };
+
+let sideEffectsManifestRoot: string | null | undefined;
+let sideEffectsManifestLoader: SideEffectsManifestLoader | undefined;
+
+/**
+ * Load one package's manifest shards. Cache validation is throttled so a
+ * manifest edit is observed by a long-lived editor process without doing
+ * filesystem work for every import.
+ * @param packageName - Package whose side-effect manifest should be loaded.
+ * @returns The package's side-effect files and whether its manifest was available.
+ */
+function loadSideEffectsSet(packageName: SideEffectsPackageName) {
+    if (sideEffectsManifestRoot === undefined) {
+        sideEffectsManifestRoot = FindSideEffectsManifestRoot(__dirname);
+    }
+    if (!sideEffectsManifestRoot) {
+        return { available: false, files: new Set() };
+    }
+    sideEffectsManifestLoader ??= new SideEffectsManifestLoader(sideEffectsManifestRoot);
+    return sideEffectsManifestLoader.load(packageName);
+}
 
 export = plugin;

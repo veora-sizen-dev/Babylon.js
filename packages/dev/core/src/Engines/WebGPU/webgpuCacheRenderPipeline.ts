@@ -3,17 +3,18 @@
 /* eslint-disable jsdoc/require-jsdoc */
 import { Constants } from "../constants";
 import * as WebGPUConstants from "./webgpuConstants";
-import type { Effect } from "../../Materials/effect";
-import type { InternalTexture } from "../../Materials/Textures/internalTexture";
-import { VertexBuffer } from "../../Buffers/buffer";
-import type { DataBuffer } from "../../Buffers/dataBuffer";
-import type { Nullable } from "../../types";
-import type { WebGPUHardwareTexture } from "./webgpuHardwareTexture";
-import type { WebGPUPipelineContext } from "./webgpuPipelineContext";
+import { type Effect } from "../../Materials/effect";
+import { type InternalTexture } from "../../Materials/Textures/internalTexture";
+import { VertexBuffer } from "../../Buffers/buffer.pure";
+import { type DataBuffer } from "../../Buffers/dataBuffer";
+import { type Nullable } from "../../types";
+import { type WebGPUHardwareTexture } from "./webgpuHardwareTexture";
+import { type WebGPUPipelineContext } from "./webgpuPipelineContext";
 import { WebGPUTextureHelper } from "./webgpuTextureHelper";
 import { renderableTextureFormatToIndex } from "./webgpuTextureManager";
 import { checkNonFloatVertexBuffers } from "core/Buffers/buffer.nonFloatVertexBuffers";
 import { Logger } from "core/Misc/logger";
+import { _CanMergeVertexBuffer, _HasValidVertexBufferOffsetRange } from "./webgpuVertexBufferLayout.functions";
 
 enum StatePosition {
     StencilReadMask = 0,
@@ -77,6 +78,8 @@ const stencilOpToIndex: { [name: number]: number } = {
 };
 
 const colorStates = [0, 0, 0, 0];
+// VertexBuffer.hashCode uses at most bit 23 for WebGPU's maximum 2048-byte stride.
+const vertexBufferLayoutContinuation = 1 << 26;
 
 /** @internal */
 export abstract class WebGPUCacheRenderPipeline {
@@ -89,7 +92,62 @@ export abstract class WebGPUCacheRenderPipeline {
 
     public disabled: boolean;
 
+    /**
+     * The pipeline being created for the last tryGetRenderPipeline call that returned null
+     */
+    public lastPendingPipeline: Nullable<Promise<GPURenderPipeline>> = null;
+
     private static _NumPipelineCreationCurrentFrame = 0;
+
+    // pipelines being created asynchronously, by cache token (the cache is shared): one creation per pipeline configuration
+    private static _PendingPipelines = new Map<any, Promise<GPURenderPipeline>>();
+    // cache tokens whose asynchronous creation failed: created synchronously at their next miss, which reports the error as usual
+    private static _FailedPipelines = new Set<any>();
+    // bumped when the cache is reset (a device change, the last engine disposed): a creation that completes after it is ignored
+    private static _AsyncGeneration = 0;
+
+    /**
+     * The number of pipelines being created asynchronously, for all the engines (they share the pipeline cache). The readiness of an
+     * engine counts only the creations it waits for (numAwaitedPipelines of its cache)
+     */
+    public static get NumPendingPipelines(): number {
+        return WebGPUCacheRenderPipeline._PendingPipelines.size;
+    }
+
+    /**
+     * Forgets the asynchronous creations, pending and failed (the cache was reset): one that completes later, on the device it was
+     * started on, is ignored, neither kept nor reported.
+     * @internal
+     */
+    public static _ResetAsyncCreations(): void {
+        WebGPUCacheRenderPipeline._AsyncGeneration++;
+        WebGPUCacheRenderPipeline._PendingPipelines.clear();
+        WebGPUCacheRenderPipeline._FailedPipelines.clear();
+    }
+
+    // the asynchronous creations this cache (its engine) waits for: started by it, or by another engine and drawn by this one too. A
+    // creation removes itself from the set it was added to, so one that completes after the set was forgotten does not count
+    private _awaitedPipelines = new Set<Promise<GPURenderPipeline>>();
+
+    /**
+     * The number of pipelines this cache waits for while they are created asynchronously: the readiness of its engine. A creation
+     * for another engine counts once this one draws the same pipeline
+     */
+    public get numAwaitedPipelines(): number {
+        return this._awaitedPipelines.size;
+    }
+
+    /**
+     * Forgets the creations this cache waits for (its device was lost, its engine disposed): they no longer count, even when they
+     * complete later.
+     * @internal
+     */
+    public _forgetAwaitedPipelines(): void {
+        this._awaitedPipelines = new Set();
+    }
+
+    /** Index of the effect id in the states */
+    protected static readonly _ShaderStageIndex = StatePosition.ShaderStage;
 
     protected _states: number[];
     protected _statesLength: number;
@@ -147,7 +205,8 @@ export abstract class WebGPUCacheRenderPipeline {
     constructor(device: GPUDevice, emptyVertexBuffer: VertexBuffer) {
         this._device = device;
         this._useTextureStage = true; // we force usage because we must handle depth textures with "float" filtering, which can't be fixed by a caps (like "textureFloatLinearFiltering" can for float textures)
-        this._states = new Array(30); // pre-allocate enough room so that no new allocation will take place afterwards
+        // Each attribute can add a format state and a non-zero descriptor offset state.
+        this._states = new Array(StatePosition.VertexState + 2 * (device.limits.maxVertexAttributes || 16));
         this._statesLength = 0;
         this._stateDirtyLowestIndex = 0;
         this._emptyVertexBuffer = emptyVertexBuffer;
@@ -194,23 +253,15 @@ export abstract class WebGPUCacheRenderPipeline {
     public readonly mrtTextureArray: InternalTexture[];
     public readonly mrtTextureCount: number = 0;
 
-    public getRenderPipeline(fillMode: number, effect: Effect, sampleCount: number, textureState = 0): GPURenderPipeline {
-        sampleCount = WebGPUTextureHelper.GetSample(sampleCount);
-
-        if (this.disabled) {
-            const topology = WebGPUCacheRenderPipeline._GetTopology(fillMode);
-
-            this._setVertexState(effect); // to fill this.vertexBuffers with correct data
-            this._setTextureState(textureState);
-
-            this._parameter.pipeline = this._createRenderPipeline(effect, topology, sampleCount);
-
-            WebGPUCacheRenderPipeline.NumCacheMiss++;
-            WebGPUCacheRenderPipeline._NumPipelineCreationCurrentFrame++;
-
-            return this._parameter.pipeline;
-        }
-
+    /**
+     * Performs the cache state setup and lookup for a render pipeline.
+     * @param fillMode defines the fill mode used to configure the rasterization state
+     * @param effect defines the effect containing the shader and vertex input layout
+     * @param sampleCount defines the number of samples to use for MSAA
+     * @param textureState defines the encoded texture state used for the pipeline cache key
+     * @returns the cached pipeline on hit, or null on miss (with cache state ready for creation)
+     */
+    private _lookupRenderPipeline(fillMode: number, effect: Effect, sampleCount: number, textureState: number): Nullable<GPURenderPipeline> {
         this._setShaderStage(effect.uniqueId);
         this._setRasterizationState(fillMode, sampleCount);
         this._setColorStates();
@@ -236,6 +287,31 @@ export abstract class WebGPUCacheRenderPipeline {
             return this._parameter.pipeline;
         }
 
+        return null;
+    }
+
+    public getRenderPipeline(fillMode: number, effect: Effect, sampleCount: number, textureState = 0): GPURenderPipeline {
+        sampleCount = WebGPUTextureHelper.GetSample(sampleCount);
+
+        if (this.disabled) {
+            const topology = WebGPUCacheRenderPipeline._GetTopology(fillMode);
+
+            this._setVertexState(effect); // to fill this.vertexBuffers with correct data
+            this._setTextureState(textureState);
+
+            this._parameter.pipeline = this._createRenderPipeline(effect, topology, sampleCount);
+
+            WebGPUCacheRenderPipeline.NumCacheMiss++;
+            WebGPUCacheRenderPipeline._NumPipelineCreationCurrentFrame++;
+
+            return this._parameter.pipeline;
+        }
+
+        const cached = this._lookupRenderPipeline(fillMode, effect, sampleCount, textureState);
+        if (cached) {
+            return cached;
+        }
+
         const topology = WebGPUCacheRenderPipeline._GetTopology(fillMode);
 
         this._parameter.pipeline = this._createRenderPipeline(effect, topology, sampleCount);
@@ -245,6 +321,35 @@ export abstract class WebGPUCacheRenderPipeline {
         WebGPUCacheRenderPipeline._NumPipelineCreationCurrentFrame++;
 
         return this._parameter.pipeline;
+    }
+
+    /**
+     * Like getRenderPipeline, but a pipeline missing from the cache is created asynchronously (preWarmPipeline) and null is returned
+     * until it is cached; the pending creation is then in lastPendingPipeline. A pipeline whose asynchronous creation failed is
+     * created synchronously at its next miss, so that its error is reported as with getRenderPipeline.
+     * @param fillMode defines the fill mode used to configure the rasterization state
+     * @param effect defines the effect containing the shader and vertex input layout
+     * @param sampleCount defines the number of samples to use for MSAA
+     * @param textureState defines the encoded texture state used for the pipeline cache key
+     * @returns the pipeline, or null while it is being created
+     */
+    public tryGetRenderPipeline(fillMode: number, effect: Effect, sampleCount: number, textureState = 0): Nullable<GPURenderPipeline> {
+        if (this.disabled) {
+            return this.getRenderPipeline(fillMode, effect, sampleCount, textureState);
+        }
+
+        const cached = this._lookupRenderPipeline(fillMode, effect, WebGPUTextureHelper.GetSample(sampleCount), textureState);
+        if (cached) {
+            return cached;
+        }
+
+        if (WebGPUCacheRenderPipeline._FailedPipelines.delete(this._parameter.token)) {
+            return this.getRenderPipeline(fillMode, effect, sampleCount, textureState);
+        }
+
+        this.lastPendingPipeline = this.preWarmPipeline(fillMode, effect, sampleCount, textureState);
+
+        return null;
     }
 
     public endFrame(): void {
@@ -584,13 +689,13 @@ export abstract class WebGPUCacheRenderPipeline {
             case Constants.GL_ALPHA_FUNCTION_ONE_MINUS_CONSTANT_ALPHA:
                 return WebGPUConstants.BlendFactor.OneMinusConstant;
             case Constants.GL_ALPHA_FUNCTION_SRC1_COLOR:
-                return WebGPUConstants.BlendFactor.Src1;
+                return WebGPUConstants.BlendFactor.Src1 as GPUBlendFactor;
             case Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC1_COLOR:
-                return WebGPUConstants.BlendFactor.OneMinusSrc1;
+                return WebGPUConstants.BlendFactor.OneMinusSrc1 as GPUBlendFactor;
             case Constants.GL_ALPHA_FUNCTION_SRC1_ALPHA:
-                return WebGPUConstants.BlendFactor.Src1Alpha;
+                return WebGPUConstants.BlendFactor.Src1Alpha as GPUBlendFactor;
             case Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC1_ALPHA:
-                return WebGPUConstants.BlendFactor.OneMinusSrc1Alpha;
+                return WebGPUConstants.BlendFactor.OneMinusSrc1Alpha as GPUBlendFactor;
             default:
                 return WebGPUConstants.BlendFactor.One;
         }
@@ -686,6 +791,16 @@ export abstract class WebGPUCacheRenderPipeline {
                         return normalized ? WebGPUConstants.VertexFormat.Unorm16x4 : WebGPUConstants.VertexFormat.Uint16x4;
                 }
                 break;
+            case VertexBuffer.HALF_FLOAT:
+                switch (size) {
+                    case 1:
+                    case 2:
+                        return WebGPUConstants.VertexFormat.Float16x2;
+                    case 3:
+                    case 4:
+                        return WebGPUConstants.VertexFormat.Float16x4;
+                }
+                break;
             case VertexBuffer.INT:
                 switch (size) {
                     case 1:
@@ -764,7 +879,7 @@ export abstract class WebGPUCacheRenderPipeline {
         const frontFace = this._frontFace;
         const cullMode = this._cullEnabled ? this._cullFace : 0;
         const clampDepth = this._clampDepth ? 1 : 0;
-        const alphaToCoverage = this._alphaToCoverageEnabled ? 1 : 0;
+        const alphaToCoverage = this._alphaToCoverageEnabled && sampleCount > 1 ? 1 : 0;
         const rasterizationState = frontFace - 1 + (cullMode << 1) + (clampDepth << 3) + (alphaToCoverage << 4) + (topology << 5) + (sampleCount << 8);
 
         if (this._rasterizationState !== rasterizationState) {
@@ -882,25 +997,26 @@ export abstract class WebGPUCacheRenderPipeline {
             // We optimize usage of GPUVertexBufferLayout: we will create a single GPUVertexBufferLayout for all the attributes which follow each other and which use the same GPU buffer
             // However, there are some constraints in the attribute.offset value range, so we must check for them before being able to reuse the same GPUVertexBufferLayout
             // See _getVertexInputDescriptor() below
-            if (vertexBuffer._validOffsetRange === undefined) {
-                const offset = vertexBuffer.effectiveByteOffset;
-                const formatSize = vertexBuffer.getSize(true);
-                const byteStride = vertexBuffer.effectiveByteStride;
+            _HasValidVertexBufferOffsetRange(vertexBuffer, this._kMaxVertexBufferStride);
 
-                vertexBuffer._validOffsetRange =
-                    (offset + formatSize <= this._kMaxVertexBufferStride && byteStride === 0) || (byteStride !== 0 && offset + formatSize <= byteStride);
-            }
-
-            if (!(currentGPUBuffer && currentGPUBuffer === buffer && vertexBuffer._validOffsetRange)) {
+            const canMergeWithCurrentBuffer = _CanMergeVertexBuffer(currentGPUBuffer, buffer, vertexBuffer);
+            if (!canMergeWithCurrentBuffer) {
                 // we can't combine the previous vertexBuffer with the current one
                 this.vertexBuffers[numVertexBuffers++] = vertexBuffer;
                 currentGPUBuffer = vertexBuffer._validOffsetRange ? buffer : null;
             }
 
-            const vid = vertexBuffer.hashCode + (location << 7);
+            const vid = vertexBuffer.hashCode + (location << 7) + (canMergeWithCurrentBuffer ? vertexBufferLayoutContinuation : 0);
+            const descriptorOffset = vertexBuffer._validOffsetRange ? vertexBuffer.effectiveByteOffset : 0;
 
             this._isDirty = this._isDirty || this._states[newNumStates] !== vid;
             this._states[newNumStates++] = vid;
+            if (descriptorOffset !== 0) {
+                // Offset states are negative so they cannot collide with vertex format states.
+                const offsetState = -descriptorOffset;
+                this._isDirty = this._isDirty || this._states[newNumStates] !== offsetState;
+                this._states[newNumStates++] = offsetState;
+            }
         }
 
         this.vertexBuffers.length = numVertexBuffers;
@@ -1017,7 +1133,7 @@ export abstract class WebGPUCacheRenderPipeline {
             // We reuse the same GPUVertexBufferLayout for all attributes that use the same underlying GPU buffer (and for attributes that follow each other in the attributes array)
             let offset = vertexBuffer.effectiveByteOffset;
             const invalidOffsetRange = !vertexBuffer._validOffsetRange;
-            if (!(currentGPUBuffer && currentGPUAttributes && currentGPUBuffer === buffer) || invalidOffsetRange) {
+            if (!_CanMergeVertexBuffer(currentGPUBuffer, buffer, vertexBuffer)) {
                 const vertexBufferDescriptor: GPUVertexBufferLayout = {
                     arrayStride: vertexBuffer.effectiveByteStride,
                     stepMode: vertexBuffer.getIsInstanced() ? WebGPUConstants.VertexStepMode.Instance : WebGPUConstants.VertexStepMode.Vertex,
@@ -1032,7 +1148,7 @@ export abstract class WebGPUCacheRenderPipeline {
                 }
             }
 
-            currentGPUAttributes.push({
+            currentGPUAttributes!.push({
                 shaderLocation: location,
                 offset,
                 format: WebGPUCacheRenderPipeline._GetVertexInputDescriptorFormat(vertexBuffer),
@@ -1044,7 +1160,7 @@ export abstract class WebGPUCacheRenderPipeline {
         return descriptors;
     }
 
-    private _createRenderPipeline(effect: Effect, topology: GPUPrimitiveTopology, sampleCount: number): GPURenderPipeline {
+    private _buildRenderPipelineDescriptor(effect: Effect, topology: GPUPrimitiveTopology, sampleCount: number): GPURenderPipelineDescriptor {
         const webgpuPipelineContext = effect._pipelineContext as WebGPUPipelineContext;
         const inputStateDescriptor = this._getVertexInputDescriptor(effect);
         const pipelineLayout = this._createPipelineLayout(webgpuPipelineContext);
@@ -1066,7 +1182,8 @@ export abstract class WebGPUCacheRenderPipeline {
                     const alphaBlend = this._getAphaBlendState(i < this._numAlphaBlendTargetsEnabled ? i : 0);
                     const colorBlend = this._getColorBlendState(i < this._numAlphaBlendTargetsEnabled ? i : 0);
 
-                    if (alphaBlend && colorBlend) {
+                    const isIntegerFormat = format.endsWith("uint") || format.endsWith("sint");
+                    if (descr.writeMask !== 0 && !isIntegerFormat && alphaBlend && colorBlend) {
                         descr.blend = {
                             alpha: alphaBlend,
                             color: colorBlend,
@@ -1086,7 +1203,9 @@ export abstract class WebGPUCacheRenderPipeline {
                 const alphaBlend = this._getAphaBlendState(0);
                 const colorBlend = this._getColorBlendState(0);
 
-                if (alphaBlend && colorBlend) {
+                const format = this._webgpuColorFormat[0];
+                const isIntegerFormat = format.endsWith("uint") || format.endsWith("sint");
+                if (!isIntegerFormat && alphaBlend && colorBlend) {
                     descr.blend = {
                         alpha: alphaBlend,
                         color: colorBlend,
@@ -1131,7 +1250,7 @@ export abstract class WebGPUCacheRenderPipeline {
             primitiveState.stripIndexFormat = stripIndexFormat;
         }
 
-        return this._device.createRenderPipeline({
+        return {
             label: `RenderPipeline_${colorStates[0]?.format ?? "nooutput"}_${this._webgpuDepthStencilFormat ?? "nodepth"}_samples${sampleCount}_textureState${this._textureState}`,
             layout: pipelineLayout,
             vertex: {
@@ -1150,8 +1269,6 @@ export abstract class WebGPUCacheRenderPipeline {
 
             multisample: {
                 count: sampleCount,
-                /*mask,
-                alphaToCoverageEnabled,*/
             },
             depthStencil:
                 this._webgpuDepthStencilFormat === undefined
@@ -1168,6 +1285,85 @@ export abstract class WebGPUCacheRenderPipeline {
                           depthBiasClamp: topologyIsTriangle ? this._depthBiasClamp : 0,
                           depthBiasSlopeScale: topologyIsTriangle ? this._depthBiasSlopeScale : 0,
                       },
-        });
+        };
+    }
+
+    private _createRenderPipeline(effect: Effect, topology: GPUPrimitiveTopology, sampleCount: number): GPURenderPipeline {
+        return this._device.createRenderPipeline(this._buildRenderPipelineDescriptor(effect, topology, sampleCount));
+    }
+
+    /**
+     * Pre-warms a render pipeline asynchronously. Sets up the cache state,
+     * checks for a cache hit, and on miss starts an async pipeline compilation.
+     * @param fillMode - the fill mode (triangle list, wireframe, etc.)
+     * @param effect - the effect to create the pipeline for
+     * @param sampleCount - the MSAA sample count
+     * @param textureState - the texture state bitmask
+     * @returns a Promise that resolves when the pipeline is compiled and cached, or null if already cached
+     */
+    public preWarmPipeline(fillMode: number, effect: Effect, sampleCount: number, textureState: number = 0): Nullable<Promise<GPURenderPipeline>> {
+        sampleCount = WebGPUTextureHelper.GetSample(sampleCount);
+
+        const cached = this._lookupRenderPipeline(fillMode, effect, sampleCount, textureState);
+        if (cached) {
+            return null;
+        }
+
+        // Capture the cache token before any subsequent cache operations overwrite it
+        const token = this._parameter.token;
+
+        // the same pipeline configuration is created once
+        const pending = WebGPUCacheRenderPipeline._PendingPipelines.get(token);
+        if (pending) {
+            this._awaitPipeline(pending);
+            return pending;
+        }
+
+        const topology = WebGPUCacheRenderPipeline._GetTopology(fillMode);
+        const descriptor = this._buildRenderPipelineDescriptor(effect, topology, sampleCount);
+        const generation = WebGPUCacheRenderPipeline._AsyncGeneration;
+
+        // eslint-disable-next-line github/no-then
+        const promise = this._device.createRenderPipelineAsync(descriptor).then(
+            (pipeline) => {
+                if (generation !== WebGPUCacheRenderPipeline._AsyncGeneration) {
+                    return pipeline;
+                }
+                WebGPUCacheRenderPipeline._PendingPipelines.delete(token);
+                this._setRenderPipeline({ token, pipeline });
+
+                WebGPUCacheRenderPipeline.NumCacheMiss++;
+
+                return pipeline;
+            },
+            (error) => {
+                if (generation !== WebGPUCacheRenderPipeline._AsyncGeneration) {
+                    throw error;
+                }
+                WebGPUCacheRenderPipeline._PendingPipelines.delete(token);
+                WebGPUCacheRenderPipeline._FailedPipelines.add(token);
+                Logger.Error(`WebGPU: the asynchronous creation of the render pipeline "${descriptor.label}" failed: ${error?.message ?? error}`);
+                throw error;
+            }
+        );
+        WebGPUCacheRenderPipeline._PendingPipelines.set(token, promise);
+        this._awaitPipeline(promise);
+        // the error is reported above; callers still get the rejection
+        // eslint-disable-next-line github/no-then
+        promise.catch(() => {});
+
+        return promise;
+    }
+
+    // this cache waits for the creation until it completes or fails
+    private _awaitPipeline(promise: Promise<GPURenderPipeline>): void {
+        const awaitedPipelines = this._awaitedPipelines;
+        if (awaitedPipelines.has(promise)) {
+            return;
+        }
+        awaitedPipelines.add(promise);
+        const done = () => awaitedPipelines.delete(promise);
+        // eslint-disable-next-line github/no-then
+        promise.then(done, done);
     }
 }

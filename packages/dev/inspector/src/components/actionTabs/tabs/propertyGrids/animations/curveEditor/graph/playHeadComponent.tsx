@@ -1,9 +1,9 @@
-import type { Observer } from "core/Misc/observable";
-import type { Scene } from "core/scene";
-import type { Nullable } from "core/types";
+import { type Observer } from "core/Misc/observable";
+import { type Scene } from "core/scene";
+import { type Nullable } from "core/types";
 import * as React from "react";
-import type { GlobalState } from "../../../../../../globalState";
-import type { Context, IActiveAnimationChangedOptions } from "../context";
+import { type GlobalState } from "../../../../../../globalState";
+import { type Context, type IActiveAnimationChangedOptions } from "../context";
 
 interface IPlayHeadComponentProps {
     globalState: GlobalState;
@@ -68,7 +68,7 @@ export class PlayHeadComponent extends React.Component<IPlayHeadComponentProps, 
 
             if (runtimeAnimation) {
                 this._moveHead(runtimeAnimation.currentFrame);
-            } else if (!this._playHeadCircle.current?.innerHTML) {
+            } else if (!this._playHeadCircle.current?.textContent) {
                 this._moveHead(0);
             }
         });
@@ -99,7 +99,7 @@ export class PlayHeadComponent extends React.Component<IPlayHeadComponentProps, 
         }
 
         this._playHead.current.style.left = this._frameToPixel(frame) + "px";
-        this._playHeadCircle.current.innerHTML = frame.toFixed(0);
+        this._playHeadCircle.current.textContent = frame.toFixed(0);
 
         this.props.context.activeFrame = frame;
         this.props.context.onPlayheadMoved.notifyObservers(frame);

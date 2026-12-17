@@ -1,10 +1,10 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import * as React from "react";
-import type { GlobalState } from "../../globalState";
+import { type GlobalState } from "../../globalState";
 import { LineContainerComponent } from "../../sharedComponents/lineContainerComponent";
 import { DraggableLineComponent } from "../../sharedComponents/draggableLineComponent";
-import type { Observer } from "core/Misc/observable";
-import type { Nullable } from "core/types";
+import { type Observer } from "core/Misc/observable";
+import { type Nullable } from "core/types";
 import { DraggableLineWithButtonComponent } from "../../sharedComponents/draggableLineWithButtonComponent";
 import { LineWithFileButtonComponent } from "../../sharedComponents/lineWithFileButtonComponent";
 import { Tools } from "core/Misc/tools";
@@ -33,6 +33,7 @@ export class NodeListComponent extends React.Component<INodeListComponentProps, 
         ClearBlock: "Clears a texture",
         CopyTextureBlock: "Copies a texture to another texture",
         GenerateMipmapsBlock: "Generates mipmaps for a texture",
+        MinMaxReducerBlock: "Reduces a texture's red channel to min/max. WebGPU also supports single-sampled off-screen depth/stencil attachments.",
         BlackAndWhiteBlock: "Applies a black and white post process",
         BloomBlock: "Applies a bloom post process",
         BlurBlock: "Applies a blur post process",
@@ -65,6 +66,7 @@ export class NodeListComponent extends React.Component<INodeListComponentProps, 
         MotionBlurBlock: "Applies a motion blur post process",
         ConvolutionBlock: "Applies a convolution post process",
         ScreenSpaceCurvatureBlock: "Applies a screen space curvature post process",
+        MeshBlendingBlock: "Blends colors across seams between objects",
         SharpenBlock: "Applies a sharpen post process",
         ColorCorrectionBlock: "Applies a color correction post process",
         FilterBlock: "Applies a kernel filter post process",
@@ -74,6 +76,7 @@ export class NodeListComponent extends React.Component<INodeListComponentProps, 
         VolumetricLightingBlock: "Applies a volumetric lighting post process",
         LightingVolumeBlock: "Generate lighting volume",
         SelectionOutlineLayerBlock: "Adds a selection outline effect to a texture",
+        IblShadowsRendererBlock: "Computes IBL shadows using voxel tracing",
     };
 
     private _customFrameList: { [key: string]: string };
@@ -199,6 +202,7 @@ export class NodeListComponent extends React.Component<INodeListComponentProps, 
                 "MotionBlurBlock",
                 "PassBlock",
                 "PassCubeBlock",
+                "MeshBlendingBlock",
                 "ScreenSpaceCurvatureBlock",
                 "SharpenBlock",
                 "SSAO2Block",
@@ -208,8 +212,15 @@ export class NodeListComponent extends React.Component<INodeListComponentProps, 
                 "VolumetricLightingBlock",
             ],
             Output_Nodes: ["OutputBlock"],
-            Rendering: ["ObjectRendererBlock", "GeometryRendererBlock", "ShadowGeneratorBlock", "CascadedShadowGeneratorBlock", "UtilityLayerRendererBlock"],
-            Textures: ["ClearBlock", "CopyTextureBlock", "GenerateMipmapsBlock"],
+            Rendering: [
+                "ObjectRendererBlock",
+                "GeometryRendererBlock",
+                "ShadowGeneratorBlock",
+                "CascadedShadowGeneratorBlock",
+                "IblShadowsRendererBlock",
+                "UtilityLayerRendererBlock",
+            ],
+            Textures: ["ClearBlock", "CopyTextureBlock", "GenerateMipmapsBlock", "MinMaxReducerBlock"],
         };
 
         const customBlockDescriptions = this.props.globalState.customBlockDescriptions;

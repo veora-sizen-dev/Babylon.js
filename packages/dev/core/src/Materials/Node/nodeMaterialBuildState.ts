@@ -1,15 +1,90 @@
 import { NodeMaterialBlockConnectionPointTypes } from "./Enums/nodeMaterialBlockConnectionPointTypes";
 import { NodeMaterialBlockTargets } from "./Enums/nodeMaterialBlockTargets";
-import type { NodeMaterialBuildStateSharedData } from "./nodeMaterialBuildStateSharedData";
+import { type NodeMaterialBuildStateSharedData } from "./nodeMaterialBuildStateSharedData";
 import { ShaderLanguage } from "../shaderLanguage";
-import type { NodeMaterialConnectionPoint } from "./nodeMaterialBlockConnectionPoint";
+import { type NodeMaterialConnectionPoint } from "./nodeMaterialBlockConnectionPoint";
 import { ShaderStore as EngineShaderStore } from "../../Engines/shaderStore";
 import { Constants } from "../../Engines/constants";
-import type { NodeMaterialBlock } from "./nodeMaterialBlock";
+import { type NodeMaterialBlock } from "./nodeMaterialBlock";
 import { Process } from "core/Engines/Processors/shaderProcessor";
-import type { _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
+import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
 import { WebGLShaderProcessor } from "core/Engines/WebGL/webGLShaderProcessors";
 import { Logger } from "core/Misc/logger";
+
+const AttributeKeywords = ["attribute "];
+const UniformKeywords = ["uniform "];
+const VaryingKeywords = ["varying ", "in "];
+
+function IsLineTerminator(char: string): boolean {
+    return char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029";
+}
+
+/**
+ * Replaces every "<whitespace><keyword><at least one char>;" declaration (on a single line) with a line feed.
+ * Equivalent to replacing /\s*?(keyword).+?;/g, but implemented with forward-only scanning so it stays linear.
+ * @param code The code to process
+ * @param keywords The declaration keywords, each including its trailing space
+ * @returns The code without the matching declarations
+ */
+function RemoveDeclarations(code: string, keywords: string[]): string {
+    const keywordIndices = keywords.map(() => -1);
+    let nextSemicolon = -1;
+    let nextLineTerminator = -1;
+    let result = "";
+    let copiedUntil = 0;
+    let searchFrom = 0;
+
+    while (searchFrom < code.length) {
+        let keywordIndex = -1;
+        let keywordLength = 0;
+        for (let i = 0; i < keywords.length; i++) {
+            if (keywordIndices[i] !== -2 && keywordIndices[i] < searchFrom) {
+                const index = code.indexOf(keywords[i], searchFrom);
+                keywordIndices[i] = index === -1 ? -2 : index;
+            }
+            if (keywordIndices[i] >= 0 && (keywordIndex === -1 || keywordIndices[i] < keywordIndex)) {
+                keywordIndex = keywordIndices[i];
+                keywordLength = keywords[i].length;
+            }
+        }
+        if (keywordIndex === -1) {
+            break;
+        }
+
+        // The declaration body must contain at least one character before the semicolon.
+        const bodyStart = keywordIndex + keywordLength;
+        if (nextSemicolon !== -2 && nextSemicolon < bodyStart + 1) {
+            const index = code.indexOf(";", bodyStart + 1);
+            nextSemicolon = index === -1 ? -2 : index;
+        }
+        if (nextSemicolon === -2) {
+            break;
+        }
+        if (nextLineTerminator !== -2 && nextLineTerminator < bodyStart) {
+            nextLineTerminator = -2;
+            for (let i = bodyStart; i < code.length; i++) {
+                if (IsLineTerminator(code[i])) {
+                    nextLineTerminator = i;
+                    break;
+                }
+            }
+        }
+        if (nextLineTerminator !== -2 && nextLineTerminator < nextSemicolon) {
+            searchFrom = keywordIndex + 1;
+            continue;
+        }
+
+        let start = keywordIndex;
+        while (start > copiedUntil && /\s/.test(code[start - 1])) {
+            start--;
+        }
+        result += code.substring(copiedUntil, start) + "\n";
+        copiedUntil = nextSemicolon + 1;
+        searchFrom = copiedUntil;
+    }
+
+    return copiedUntil === 0 ? code : result + code.substring(copiedUntil);
+}
 
 /**
  * Class used to store node based material build state
@@ -213,9 +288,34 @@ export class NodeMaterialBuildState {
             this.compilationString = "#if defined(WEBGL2) || defined(WEBGPU)\nprecision highp sampler2DArray;\n#endif\n" + this.compilationString;
 
             if (isFragmentMode) {
-                this.compilationString =
-                    "#if defined(PREPASS)\r\n#extension GL_EXT_draw_buffers : require\r\nlayout(location = 0) out highp vec4 glFragData[SCENE_MRT_COUNT];\r\nhighp vec4 gl_FragColor;\r\n#endif\r\n" +
-                    this.compilationString;
+                let prePassDeclaration = "#if defined(PREPASS)\r\n" + "#extension GL_EXT_draw_buffers : require\r\n" + "#ifdef PREPASS_MESH_BLEND_TAG\r\n";
+
+                for (let index = 0; index < 8; index++) {
+                    prePassDeclaration += `#if SCENE_MRT_COUNT > ${index}\r\n`;
+                    prePassDeclaration += `#if PREPASS_MESH_BLEND_TAG_INDEX == ${index}\r\n`;
+                    prePassDeclaration += `layout(location = ${index}) out highp uvec4 meshBlendTagOutput;\r\n`;
+                    prePassDeclaration += "#else\r\n";
+                    prePassDeclaration += `layout(location = ${index}) out highp vec4 glFragData${index};\r\n`;
+                    prePassDeclaration += "#endif\r\n";
+                    prePassDeclaration += "#endif\r\n";
+                }
+
+                prePassDeclaration += "void writeGeometryFragmentOutput(highp int index, highp vec4 value) {\r\n";
+                for (let index = 0; index < 8; index++) {
+                    prePassDeclaration += `#if SCENE_MRT_COUNT > ${index} && PREPASS_MESH_BLEND_TAG_INDEX != ${index}\r\n`;
+                    prePassDeclaration += `if (index == ${index}) { glFragData${index} = value; }\r\n`;
+                    prePassDeclaration += "#endif\r\n";
+                }
+                prePassDeclaration += "}\r\n";
+                prePassDeclaration += "#define WRITE_GEOMETRY_FRAGMENT_OUTPUT(INDEX, VALUE) writeGeometryFragmentOutput(INDEX, VALUE)\r\n";
+                prePassDeclaration += "#else\r\n";
+                prePassDeclaration += "layout(location = 0) out highp vec4 glFragData[SCENE_MRT_COUNT];\r\n";
+                prePassDeclaration += "#define WRITE_GEOMETRY_FRAGMENT_OUTPUT(INDEX, VALUE) gl_FragData[INDEX] = VALUE\r\n";
+                prePassDeclaration += "#endif\r\n";
+                prePassDeclaration += "highp vec4 gl_FragColor;\r\n";
+                prePassDeclaration += "#endif\r\n";
+
+                this.compilationString = prePassDeclaration + this.compilationString;
             }
 
             for (const extensionName in this.extensions) {
@@ -478,11 +578,12 @@ export class NodeMaterialBuildState {
             removeUniforms?: boolean;
             removeVaryings?: boolean;
             removeIfDef?: boolean;
+            define?: string;
             replaceStrings?: { search: RegExp; replace: string }[];
         },
         storeKey: string = ""
     ) {
-        const key = includeName + storeKey;
+        const key = includeName + storeKey + (options?.define ? `_${options.define}` : "");
         if (this.functions[key]) {
             return;
         }
@@ -497,6 +598,10 @@ export class NodeMaterialBuildState {
 
             if (this.sharedData.emitComments) {
                 this.functions[key] = comments + `\n` + this.functions[key];
+            }
+
+            if (options?.define) {
+                this.functions[key] = `#ifdef ${options.define}\n${this.functions[key]}#endif\n`;
             }
 
             return;
@@ -516,15 +621,15 @@ export class NodeMaterialBuildState {
         }
 
         if (options.removeAttributes) {
-            this.functions[key] = this.functions[key].replace(/\s*?attribute .+?;/g, "\n");
+            this.functions[key] = RemoveDeclarations(this.functions[key], AttributeKeywords);
         }
 
         if (options.removeUniforms) {
-            this.functions[key] = this.functions[key].replace(/\s*?uniform .*?;/g, "\n");
+            this.functions[key] = RemoveDeclarations(this.functions[key], UniformKeywords);
         }
 
         if (options.removeVaryings) {
-            this.functions[key] = this.functions[key].replace(/\s*?(varying|in) .+?;/g, "\n");
+            this.functions[key] = RemoveDeclarations(this.functions[key], VaryingKeywords);
         }
 
         if (options.replaceStrings) {
@@ -532,6 +637,10 @@ export class NodeMaterialBuildState {
                 const replaceString = options.replaceStrings[index];
                 this.functions[key] = this.functions[key].replace(replaceString.search, replaceString.replace);
             }
+        }
+
+        if (options.define) {
+            this.functions[key] = `#ifdef ${options.define}\n${this.functions[key]}#endif\n`;
         }
     }
 
@@ -748,10 +857,33 @@ export class NodeMaterialBuildState {
             if (output.type === NodeMaterialBlockConnectionPointTypes.Color3 || output.type === NodeMaterialBlockConnectionPointTypes.Vector3) {
                 return `toLinearSpaceVec3(${output.associatedVariableName})`;
             }
+            if (output.type === NodeMaterialBlockConnectionPointTypes.Color4 || output.type === NodeMaterialBlockConnectionPointTypes.Vector4) {
+                return `toLinearSpaceVec4(${output.associatedVariableName})`;
+            }
 
             return `toLinearSpace(${output.associatedVariableName})`;
         }
         return `toLinearSpace(${output.associatedVariableName})`;
+    }
+
+    /**
+     * @internal The conversion of an output to gamma space. WGSL has no overloads: its helper functions convert a vec4 (toGammaSpace)
+     * and a vec3 (toGammaSpaceVec3), and a float is converted as a vec3, with the same exact or approximate conversion
+     * @param output the output to convert
+     * @returns the expression of the converted output
+     */
+    public _toGammaSpace(output: NodeMaterialConnectionPoint) {
+        if (this.shaderLanguage === ShaderLanguage.WGSL) {
+            if (output.type === NodeMaterialBlockConnectionPointTypes.Color3 || output.type === NodeMaterialBlockConnectionPointTypes.Vector3) {
+                return `toGammaSpaceVec3(${output.associatedVariableName})`;
+            }
+            if (output.type === NodeMaterialBlockConnectionPointTypes.Float) {
+                return `toGammaSpaceVec3(vec3f(${output.associatedVariableName})).x`;
+            }
+
+            return `toGammaSpace(${output.associatedVariableName})`;
+        }
+        return `toGammaSpace(${output.associatedVariableName})`;
     }
 
     /**

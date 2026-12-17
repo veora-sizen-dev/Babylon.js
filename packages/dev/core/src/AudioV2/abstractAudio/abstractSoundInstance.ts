@@ -1,7 +1,7 @@
 import { Observable } from "../../Misc/observable";
 import { SoundState } from "../soundState";
 import { AbstractAudioNode, AudioNodeType } from "./abstractAudioNode";
-import type { AbstractSound, IAbstractSoundPlayOptions, IAbstractSoundPlayOptionsBase } from "./abstractSound";
+import { type AbstractSound, type IAbstractSoundPlayOptions, type IAbstractSoundPlayOptionsBase } from "./abstractSound";
 
 /**
  * Options for creating a sound instance.
@@ -35,6 +35,9 @@ export abstract class _AbstractSoundInstance extends AbstractAudioNode {
 
     public abstract readonly startTime: number;
 
+    /** @internal */
+    public abstract set loop(value: boolean);
+
     /** The playback state of the sound instance */
     public get state(): SoundState {
         return this._state;
@@ -50,7 +53,7 @@ export abstract class _AbstractSoundInstance extends AbstractAudioNode {
 
     public abstract play(options: Partial<IAbstractSoundPlayOptions>): void;
     public abstract pause(): void;
-    public abstract resume(): void;
+    public abstract resume(options?: Partial<IAbstractSoundPlayOptions>): void;
     public abstract stop(): void;
 
     protected _setState(value: SoundState) {

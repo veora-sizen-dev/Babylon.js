@@ -1,15 +1,15 @@
-import type { VertexBuffer } from "core/Buffers/buffer";
-import { Buffer } from "core/Buffers/buffer";
-import type { AbstractEngine } from "core/Engines/abstractEngine";
+import { type VertexBuffer, Buffer } from "core/Buffers/buffer";
+import { type AbstractEngine } from "core/Engines/abstractEngine";
 import { Constants } from "core/Engines/constants";
-import type { ThinEngine } from "core/Engines/thinEngine";
+import { type ThinEngine } from "core/Engines/thinEngine";
+import { type WebGPUEngine } from "core/Engines/webgpuEngine";
 import { DrawWrapper } from "core/Materials/drawWrapper";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
-import type { IDisposable } from "core/scene";
-import type { Nullable } from "core/types";
+import { type IDisposable } from "core/scene";
+import { type Nullable } from "core/types";
 import { SdfTextParagraph } from "./sdf/paragraph";
-import type { FontAsset } from "./fontAsset";
-import type { ParagraphOptions } from "./paragraphOptions";
+import { type FontAsset } from "./fontAsset";
+import { type ParagraphOptions } from "./paragraphOptions";
 import { ThinMatrix } from "core/Maths/ThinMaths/thinMath.matrix";
 import {
     CopyMatrixToArray,
@@ -19,7 +19,7 @@ import {
     ScalingMatrixToRef,
     TranslationMatrixToRef,
 } from "core/Maths/ThinMaths/thinMath.matrix.functions";
-import type { IColor4Like, IMatrixLike } from "core/Maths/math.like";
+import { type IColor4Like, type IMatrixLike } from "core/Maths/math.like";
 
 /**
  * Abstract Node class from Babylon.js
@@ -144,6 +144,15 @@ export class TextRenderer implements IDisposable {
      */
     public ignoreDepthBuffer = false;
 
+    /**
+     * Gets or sets if the text renderer should write to the depth buffer (default is false).
+     * When enabled, transparent pixels are discarded so that separate text renderers (and other meshes)
+     * occlude each other according to their position in the 3D scene instead of their render order.
+     * On multisampled framebuffers, alpha-to-coverage is used to preserve anti-aliased edges.
+     * This has no effect when ignoreDepthBuffer is true.
+     */
+    public writeToDepthBuffer = false;
+
     private constructor(engine: AbstractEngine, shaderLanguage: ShaderLanguage = ShaderLanguage.GLSL, font: FontAsset) {
         this._engine = engine;
         this._shaderLanguage = shaderLanguage;
@@ -162,6 +171,12 @@ export class TextRenderer implements IDisposable {
     }
 
     private _resizeBuffers(capacity: number) {
+        // The VAO references the buffers being replaced, so it must be recorded again against the new ones.
+        if (this._vertexArrayObject) {
+            (this._engine as ThinEngine).releaseVertexArrayObject(this._vertexArrayObject);
+            (<any>this._vertexArrayObject) = null;
+        }
+
         if (this._worldBuffer) {
             this._worldBuffer.dispose();
             this._worldBuffer = null;
@@ -199,7 +214,7 @@ export class TextRenderer implements IDisposable {
                 fragmentSource: fragment,
             },
             ["offsets", "world0", "world1", "world2", "world3", "uvs"],
-            ["parentWorld", "view", "projection", "uColor", "thickness", "uStrokeColor", "uStrokeInsetWidth", "uStrokeOutsetWidth", "mode", "transform"],
+            ["parentWorld", "view", "projection", "uColor", "thickness", "uStrokeColor", "uStrokeInsetWidth", "uStrokeOutsetWidth", "mode", "transform", "uDepthWrite"],
             ["fontAtlas"],
             defines,
             undefined,
@@ -267,6 +282,16 @@ export class TextRenderer implements IDisposable {
     }
 
     /**
+     * Clear all paragraphs from the renderer to allow adding new ones from scratch
+     */
+    public clearParagraphs(): void {
+        this._charMatrices.length = 0;
+        this._charUvs.length = 0;
+        this._baseLine = 0;
+        this._isDirty = true;
+    }
+
+    /**
      * Render the text using the provided view and projection matrices
      * @param viewMatrix define the view matrix to use
      * @param projectionMatrix define the projection matrix to use
@@ -309,6 +334,9 @@ export class TextRenderer implements IDisposable {
         effect.setFloat("uStrokeInsetWidth", this.strokeInsetWidth);
         effect.setFloat("uStrokeOutsetWidth", this.strokeOutsetWidth);
 
+        const writeDepth = this.writeToDepthBuffer && !this.ignoreDepthBuffer;
+        effect.setFloat("uDepthWrite", writeDepth ? 1.0 : 0.0);
+
         const instanceCount = this._charMatrices.length / 16;
 
         // Need update?
@@ -333,8 +361,25 @@ export class TextRenderer implements IDisposable {
             engine.bindBuffers(this._vertexBuffers, null, effect);
         }
 
-        engine.setAlphaMode(Constants.ALPHA_COMBINE);
+        const alphaToCoverageEngine = engine as ThinEngine | WebGPUEngine;
+        const useAlphaToCoverage = writeDepth && alphaToCoverageEngine.currentSampleCount > 1;
+        const previousAlphaToCoverage = alphaToCoverageEngine.getAlphaToCoverage();
+
+        // Alpha-to-coverage converts the MSDF alpha into per-sample coverage, allowing smooth edges to write depth correctly.
+        if (useAlphaToCoverage) {
+            alphaToCoverageEngine.setAlphaToCoverage(true);
+        }
+
+        // When writing to the depth buffer, keep depth writes enabled (setAlphaMode would otherwise disable them for the ALPHA_COMBINE mode).
+        engine.setAlphaMode(useAlphaToCoverage ? Constants.ALPHA_REPLACE_COLOR : Constants.ALPHA_COMBINE, writeDepth);
+        if (writeDepth) {
+            engine.setDepthWrite(true);
+        }
         engine.drawArraysType(Constants.MATERIAL_TriangleStripDrawMode, 0, 4, instanceCount);
+
+        if (useAlphaToCoverage) {
+            alphaToCoverageEngine.setAlphaToCoverage(previousAlphaToCoverage);
+        }
         engine.unbindInstanceAttributes();
         engine.setAlphaMode(Constants.ALPHA_DISABLE);
 
@@ -375,6 +420,14 @@ export class TextRenderer implements IDisposable {
      * @returns a promise that resolves to the created TextRenderer instance
      */
     public static async CreateTextRendererAsync(font: FontAsset, engine: AbstractEngine) {
+        if (engine.isWebGPU) {
+            const { RegisterEnginesWebGPUExtensionsEngineAlphaToCoverage } = await import("core/Engines/WebGPU/Extensions/engine.alphaToCoverage.pure");
+            RegisterEnginesWebGPUExtensionsEngineAlphaToCoverage();
+        } else {
+            const { RegisterEnginesExtensionsEngineAlphaToCoverage } = await import("core/Engines/Extensions/engine.alphaToCoverage.pure");
+            RegisterEnginesExtensionsEngineAlphaToCoverage();
+        }
+
         if (!engine.getCaps().instancedArrays || !engine._features.supportSpriteInstancing) {
             throw new Error("Instanced arrays are required for MSDF text rendering.");
         }

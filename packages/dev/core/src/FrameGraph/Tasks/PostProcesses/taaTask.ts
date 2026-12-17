@@ -1,12 +1,12 @@
-import type {
-    FrameGraph,
-    FrameGraphRenderPass,
-    FrameGraphObjectRendererTask,
-    FrameGraphTextureCreationOptions,
-    Observer,
-    ObjectRenderer,
-    FrameGraphTextureHandle,
-    Scene,
+import {
+    type FrameGraph,
+    type FrameGraphRenderPass,
+    type FrameGraphObjectRendererTask,
+    type FrameGraphTextureCreationOptions,
+    type Observer,
+    type ObjectRenderer,
+    type FrameGraphTextureHandle,
+    type Scene,
 } from "core/index";
 import { ThinTAAPostProcess } from "core/PostProcesses/thinTAAPostProcess";
 import { FrameGraphPostProcessTask } from "./postProcessTask";
@@ -54,6 +54,8 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         this._frameGraph.scene.onBeforeRenderObservable.remove(this._onBeforeRenderSceneObserver);
         this._onBeforeRenderSceneObserver = this._frameGraph.scene.onBeforeRenderObservable.add(() => {
             if (this.postProcess.reprojectHistory && !this.disabled) {
+                // the jitter is written for the camera the object renderer draws in this frame
+                this.postProcess.camera = this.objectRendererTask.objectRenderer.activeCamera;
                 this.postProcess._updateJitter();
             }
         });

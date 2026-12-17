@@ -1,22 +1,23 @@
 import { NodeMaterialBlockConnectionPointTypes } from "./Enums/nodeMaterialBlockConnectionPointTypes";
-import type { NodeMaterialBuildState } from "./nodeMaterialBuildState";
-import type { Nullable } from "../../types";
+import { type NodeMaterialBuildState } from "./nodeMaterialBuildState";
+import { type Nullable } from "../../types";
 import { NodeMaterialConnectionPoint, NodeMaterialConnectionPointDirection } from "./nodeMaterialBlockConnectionPoint";
 import { NodeMaterialBlockTargets } from "./Enums/nodeMaterialBlockTargets";
-import type { Effect } from "../effect";
-import type { AbstractMesh } from "../../Meshes/abstractMesh";
-import type { Mesh } from "../../Meshes/mesh";
-import type { SubMesh } from "../../Meshes/subMesh";
-import type { NodeMaterial, NodeMaterialDefines } from "./nodeMaterial";
-import type { InputBlock } from "./Blocks/Input/inputBlock";
+import { type Effect } from "../effect";
+import { type AbstractMesh } from "../../Meshes/abstractMesh";
+import { type Light } from "../../Lights/light";
+import { type Mesh } from "../../Meshes/mesh";
+import { type SubMesh } from "../../Meshes/subMesh";
+import { type NodeMaterial, type NodeMaterialDefines } from "./nodeMaterial";
+import { type InputBlock } from "./Blocks/Input/inputBlock";
 import { UniqueIdGenerator } from "../../Misc/uniqueIdGenerator";
-import type { Scene } from "../../scene";
+import { type Scene } from "../../scene";
 import { GetClass } from "../../Misc/typeStore";
-import type { EffectFallbacks } from "../effectFallbacks";
+import { type EffectFallbacks } from "../effectFallbacks";
 import { Logger } from "core/Misc/logger";
 import { ShaderLanguage } from "../shaderLanguage";
 import { Observable } from "core/Misc/observable";
-import type { NodeMaterialTeleportOutBlock } from "./Blocks/Teleport/teleportOutBlock";
+import { type NodeMaterialTeleportOutBlock } from "./Blocks/Teleport/teleportOutBlock";
 
 /**
  * Defines a block that can be used inside a node based material
@@ -263,6 +264,15 @@ export class NodeMaterialBlock {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     public initialize(state: NodeMaterialBuildState) {
         // Do nothing
+    }
+
+    /**
+     * @internal Whether bind writes only values a recorded draw checks: those of the material and of the scene, and of the mesh its
+     * world matrix and its lights. A node material encodes again a draw only when the class that defines the bind of each of its
+     * bindable blocks declares it (see NodeMaterial._runsCodeOnBind): a bind of the user does not. This bind writes nothing
+     */
+    public get _bindsMaterialValuesOnly(): boolean {
+        return true;
     }
 
     /**
@@ -581,6 +591,44 @@ export class NodeMaterialBlock {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     public isReady(mesh: AbstractMesh, nodeMaterial: NodeMaterial, defines: NodeMaterialDefines, useInstances: boolean = false) {
         return true;
+    }
+
+    /**
+     * @internal
+     * Gets the light the block binds in a light slot of the effects of a mesh, as its bind does now. The material checks that the
+     * effect drawing the mesh can sample its resources (see _IsLightReadyForEffectResourceSlot): shader hot swapping can keep drawing
+     * with an effect built for other lights, and a light assigned to the block since the build changes what it binds before the
+     * material is built again. Called for the blocks that register in lightBlocks while building.
+     * @param slot the index of the light slot
+     * @param mesh the mesh to draw
+     * @param maxSimultaneousLights the light cap of the material
+     * @returns the light the block binds in the slot, or undefined if it binds none there
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _getBoundLight(slot: number, mesh: AbstractMesh, maxSimultaneousLights: number): Light | undefined {
+        return undefined;
+    }
+
+    /**
+     * @internal
+     * Tells whether the code of the block samples the LTC textures of the area lights in its light slots with an effect.
+     * @param effect the effect that draws the mesh
+     * @returns true if the block samples the LTC textures with the effect
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _samplesAreaLightTextures(effect: Effect): boolean {
+        return false;
+    }
+
+    /**
+     * @internal
+     * Tells whether the code of the block samples the batches of the clustered light containers in its light slots with an effect.
+     * @param effect the effect that draws the mesh
+     * @returns true if the block samples the batches with the effect
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _samplesClusteredLights(effect: Effect): boolean {
+        return false;
     }
 
     protected _linkConnectionTypes(inputIndex0: number, inputIndex1: number, looseCoupling = false) {

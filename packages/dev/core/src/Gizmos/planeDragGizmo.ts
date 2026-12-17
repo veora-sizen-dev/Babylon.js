@@ -1,20 +1,18 @@
-import type { Observer } from "../Misc/observable";
-import { Observable } from "../Misc/observable";
-import type { Nullable } from "../types";
-import type { PointerInfo } from "../Events/pointerEvents";
-import { TmpVectors, Vector3 } from "../Maths/math.vector";
-import { Color3 } from "../Maths/math.color";
-import { TransformNode } from "../Meshes/transformNode";
-import type { Node } from "../node";
-import type { Mesh } from "../Meshes/mesh";
-import { CreatePlane } from "../Meshes/Builders/planeBuilder";
+import { type Observer, Observable } from "../Misc/observable";
+import { type Nullable } from "../types";
+import { type PointerInfo } from "../Events/pointerEvents";
+import { TmpVectors, Vector3 } from "../Maths/math.vector.pure";
+import { Color3 } from "../Maths/math.color.pure";
+import { TransformNode } from "../Meshes/transformNode.pure";
+import { type Node } from "../node";
+import { type Mesh } from "../Meshes/mesh";
+import { CreatePlane } from "../Meshes/Builders/planeBuilder.pure";
 import { PointerDragBehavior } from "../Behaviors/Meshes/pointerDragBehavior";
-import type { GizmoAxisCache, IGizmo } from "./gizmo";
-import { Gizmo } from "./gizmo";
+import { type GizmoAxisCache, type IGizmo, Gizmo } from "./gizmo";
 import { UtilityLayerRenderer } from "../Rendering/utilityLayerRenderer";
-import { StandardMaterial } from "../Materials/standardMaterial";
-import type { Scene } from "../scene";
-import type { PositionGizmo } from "./positionGizmo";
+import { StandardMaterial } from "../Materials/standardMaterial.pure";
+import { type Scene } from "../scene";
+import { type PositionGizmo } from "./positionGizmo";
 
 /**
  * Interface for plane drag gizmo

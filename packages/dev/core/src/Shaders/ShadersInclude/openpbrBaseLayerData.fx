@@ -20,41 +20,41 @@ float geometry_thickness = 0.0;
 
 // Sample Base Layer properties from textures
 #ifdef BASE_WEIGHT
-    vec4 baseWeightFromTexture = texture2D(baseWeightSampler, vBaseWeightUV + uvOffset);
+    vec4 baseWeightFromTexture = TEXRD(baseWeightSampler, vBaseWeightUV + uvOffset);
 #endif
 
 #ifdef BASE_COLOR
-    vec4 baseColorFromTexture = texture2D(baseColorSampler, vBaseColorUV + uvOffset);
+    vec4 baseColorFromTexture = TEXRD(baseColorSampler, vBaseColorUV + uvOffset);
 #endif
 
 #ifdef BASE_METALNESS
-    vec4 metallicFromTexture = texture2D(baseMetalnessSampler, vBaseMetalnessUV + uvOffset);
+    vec4 metallicFromTexture = TEXRD(baseMetalnessSampler, vBaseMetalnessUV + uvOffset);
 #endif
 
 #if defined(SPECULAR_ROUGHNESS_FROM_METALNESS_TEXTURE_GREEN) && defined(BASE_METALNESS)
     float roughnessFromTexture = metallicFromTexture.g;
 #elif defined(SPECULAR_ROUGHNESS)
-    float roughnessFromTexture = texture2D(specularRoughnessSampler, vSpecularRoughnessUV + uvOffset).r;
+    float roughnessFromTexture = TEXRD(specularRoughnessSampler, vSpecularRoughnessUV + uvOffset).r;
 #endif
 
 #ifdef GEOMETRY_TANGENT
-    vec3 geometryTangentFromTexture = texture2D(geometryTangentSampler, vGeometryTangentUV + uvOffset).rgb;
+    vec3 geometryTangentFromTexture = TEXRD(geometryTangentSampler, vGeometryTangentUV + uvOffset).rgb;
 #endif
 
 #ifdef SPECULAR_ROUGHNESS_ANISOTROPY
-    float anisotropyFromTexture = texture2D(specularRoughnessAnisotropySampler, vSpecularRoughnessAnisotropyUV + uvOffset).r * vSpecularRoughnessAnisotropyInfos.y;
+    float anisotropyFromTexture = TEXRD(specularRoughnessAnisotropySampler, vSpecularRoughnessAnisotropyUV + uvOffset).r * vSpecularRoughnessAnisotropyInfos.y;
 #endif
 
 #ifdef BASE_DIFFUSE_ROUGHNESS
-    float baseDiffuseRoughnessFromTexture = texture2D(baseDiffuseRoughnessSampler, vBaseDiffuseRoughnessUV + uvOffset).r;
+    float baseDiffuseRoughnessFromTexture = TEXRD(baseDiffuseRoughnessSampler, vBaseDiffuseRoughnessUV + uvOffset).r;
 #endif
 
 #ifdef GEOMETRY_OPACITY
-    vec4 opacityFromTexture = texture2D(geometryOpacitySampler, vGeometryOpacityUV + uvOffset);
+    vec4 opacityFromTexture = TEXRD(geometryOpacitySampler, vGeometryOpacityUV + uvOffset);
 #endif
 
 #ifdef GEOMETRY_THICKNESS
-    vec4 thicknessFromTexture = texture2D(geometryThicknessSampler, vGeometryThicknessUV + uvOffset);
+    vec4 thicknessFromTexture = TEXRD(geometryThicknessSampler, vGeometryThicknessUV + uvOffset);
 #endif
 
 #ifdef DECAL
@@ -62,7 +62,7 @@ float geometry_thickness = 0.0;
 #endif
 
 #ifdef SPECULAR_COLOR
-    vec4 specularColorFromTexture = texture2D(specularColorSampler, vSpecularColorUV + uvOffset);
+    vec4 specularColorFromTexture = TEXRD(specularColorSampler, vSpecularColorUV + uvOffset);
 #endif
 // If the specular weight is coming from the specular color texture's alpha channel, don't sample the
 // weight sampler to avoid redundant texture fetches.
@@ -70,14 +70,14 @@ float geometry_thickness = 0.0;
     #ifdef SPECULAR_WEIGHT_IN_ALPHA
         // If loaded from a glTF, the specular_weight is stored in the alpha channel.
         // Otherwise, it's expected to just be a greyscale texture.
-        float specularWeightFromTexture = texture2D(specularWeightSampler, vSpecularWeightUV + uvOffset).a;
+        float specularWeightFromTexture = TEXRD(specularWeightSampler, vSpecularWeightUV + uvOffset).a;
     #else
-        float specularWeightFromTexture = texture2D(specularWeightSampler, vSpecularWeightUV + uvOffset).r;
+        float specularWeightFromTexture = TEXRD(specularWeightSampler, vSpecularWeightUV + uvOffset).r;
     #endif
 #endif
 
-#if defined(ANISOTROPIC) || defined(FUZZ) || defined(REFRACTED_BACKGROUND)
-    vec3 noise = vec3(2.0) * texture2D(blueNoiseSampler, gl_FragCoord.xy / 256.0).xyz - vec3(1.0);
+#if defined(ANISOTROPIC) || defined(FUZZ) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
+    vec3 noise = vec3(2.0) * TEXRD(blueNoiseSampler, gl_FragCoord.xy / 256.0).xyz - vec3(1.0);
 #endif
 
 // Initalize base layer properties from uniforms
@@ -85,11 +85,8 @@ base_color = vBaseColor.rgb;
 #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
     base_color *= vColor.rgb;
 #endif
-#if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
-    alpha *= vColor.a;
-#endif
 base_color *= vec3(vBaseWeight);
-alpha = vBaseColor.a;
+alpha *= vBaseColor.a;
 base_metalness = vReflectanceInfo.x;
 base_diffuse_roughness = vBaseDiffuseRoughness;
 specular_roughness = vReflectanceInfo.y;
@@ -116,11 +113,12 @@ geometry_thickness = vGeometryThickness;
 #endif
 
 // _____________________________ Alpha Information _______________________________
-#if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
-    alpha *= baseColorFromTexture.a;
-#elif defined(GEOMETRY_OPACITY)
+// Alpha-tested coverage uses the geometry opacity texture, or else the base color texture alpha.
+#ifdef GEOMETRY_OPACITY
     alpha *= opacityFromTexture.r;
     alpha *= vGeometryOpacityInfos.y;
+#elif defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
+    alpha *= baseColorFromTexture.a;
 #endif
 
 #ifdef GEOMETRY_THICKNESS
@@ -144,6 +142,18 @@ geometry_thickness = vGeometryThickness;
     #endif
 #endif
 
+// Base color texture alpha next to a geometry opacity texture, and vertex or instance color alpha, only affect
+// blending, after the alpha test, so they don't change which fragments an alpha test discards. They apply only
+// when the transparency mode blends: geometry opacity also makes opaque and alpha-tested materials blend.
+#if defined(ALPHABLEND) && defined(TRANSPARENCY_MODE_BLENDS)
+    #if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE) && defined(GEOMETRY_OPACITY)
+        alpha *= baseColorFromTexture.a;
+    #endif
+    #if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+        alpha *= vColor.a;
+    #endif
+#endif
+
 #ifdef BASE_METALNESS
     #ifdef BASE_METALNESS_FROM_METALNESS_TEXTURE_BLUE
         base_metalness *= metallicFromTexture.b;
@@ -164,7 +174,7 @@ geometry_thickness = vGeometryThickness;
     #endif
 #endif
 
-#ifdef SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE
+#if defined(SPECULAR_COLOR) && defined(SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE)
     specular_weight *= specularColorFromTexture.a;
 #elif defined(SPECULAR_WEIGHT)
     specular_weight *= specularWeightFromTexture;

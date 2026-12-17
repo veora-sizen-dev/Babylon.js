@@ -1,9 +1,9 @@
-import type { FrameGraphTask, IDisposable, Nullable } from "core/index";
-import type { ServiceDefinition } from "../../../modularity/serviceDefinition";
-import type { IGizmoService } from "../../gizmoService";
-import type { ISceneContext } from "../../sceneContext";
-import type { IWatcherService } from "../../watcherService";
-import type { ISceneExplorerService } from "./sceneExplorerService";
+import { type FrameGraphTask, type IDisposable, type Nullable } from "core/index";
+import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
+import { type IGizmoService, GizmoServiceIdentity } from "../../gizmoService";
+import { type ISceneContext, SceneContextIdentity } from "../../sceneContext";
+import { type IWatcherService, WatcherServiceIdentity } from "../../watcherService";
+import { type ISceneExplorerService, SceneExplorerServiceIdentity } from "./sceneExplorerService";
 
 import { tokens } from "@fluentui/react-components";
 import {
@@ -33,16 +33,17 @@ import { Observable } from "core/Misc/observable";
 import { Node } from "core/node";
 import { MeshIcon } from "shared-ui-components/fluent/icons";
 import { EditNodeGeometry, GetNodeGeometry } from "../../../misc/nodeGeometryEditor";
-import { GizmoServiceIdentity } from "../../gizmoService";
-import { SceneContextIdentity } from "../../sceneContext";
-import { WatcherServiceIdentity } from "../../watcherService";
+import { RecordEntityPropertyOverride } from "../../overrideCapture";
 import { DefaultCommandsOrder, DefaultSectionsOrder } from "./defaultSectionsMetadata";
-import { SceneExplorerServiceIdentity } from "./sceneExplorerService";
 
 import "core/Rendering/boundingBoxRenderer";
 
 function IsCameraFrameGraphTask(task: FrameGraphTask): task is FrameGraphTask & { camera: Camera } {
     return (task as Partial<{ camera: Camera }>).camera instanceof Camera;
+}
+
+function IsNodesSectionType(node: Node): boolean {
+    return node instanceof TransformNode || node instanceof Camera || node instanceof Light;
 }
 
 export const NodeExplorerServiceDefinition: ServiceDefinition<[], [ISceneExplorerService, ISceneContext, IGizmoService, IWatcherService]> = {
@@ -56,24 +57,39 @@ export const NodeExplorerServiceDefinition: ServiceDefinition<[], [ISceneExplore
 
         const nodeMovedObservable = new Observable<Node>();
 
+        // Set of all nodes known to be in the scene, rebuilt each time getRootEntities
+        // is called. Used by getEntityDisplayInfo to detect orphaned ancestor nodes.
+        const knownSceneNodes = new Set<Node>();
+
         const sectionRegistration = sceneExplorerService.addSection({
             displayName: "Nodes",
             order: DefaultSectionsOrder.Nodes,
             getRootEntities: () => {
-                const rootNodes = [...scene.rootNodes];
+                const rootNodes = new Set<Node>(scene.rootNodes);
+                knownSceneNodes.clear();
 
-                // If any non-root node has a parent and that parent is not one of the node types shown in the Nodes section,
-                // then we should treat it as a root node, otherwise it won't show up anywhere in scene explorer.
-                // An example of this is when a Mesh or a TransformNode is parented under a Bone.
+                // Ensure all nodes in the scene are reachable in the explorer, even if their
+                // parent was removed from the scene or is not a type shown in the Nodes section.
                 for (const node of [...scene.meshes, ...scene.transformNodes, ...scene.cameras, ...scene.lights]) {
-                    if (
-                        node.parent &&
-                        !(node.parent instanceof AbstractMesh) &&
-                        !(node.parent instanceof TransformNode) &&
-                        !(node.parent instanceof Camera) &&
-                        !(node.parent instanceof Light)
-                    ) {
-                        rootNodes.push(node);
+                    knownSceneNodes.add(node);
+
+                    if (!node.parent) {
+                        continue;
+                    }
+
+                    if (!IsNodesSectionType(node.parent)) {
+                        // Parent is not a type shown in the Nodes section (e.g. a Bone).
+                        // Treat this node as a root so it still appears in the explorer.
+                        rootNodes.add(node);
+                    } else {
+                        // Walk up through Nodes-section-type parents to find the topmost ancestor.
+                        // If that ancestor was removed from the scene (not in rootNodes), add it
+                        // so the entire subtree remains visible in the explorer.
+                        let ancestor: Node = node.parent;
+                        while (ancestor.parent && IsNodesSectionType(ancestor.parent)) {
+                            ancestor = ancestor.parent;
+                        }
+                        rootNodes.add(ancestor);
                     }
                 }
 
@@ -82,14 +98,15 @@ export const NodeExplorerServiceDefinition: ServiceDefinition<[], [ISceneExplore
                 for (const light of scene.lights) {
                     if (light instanceof ClusteredLightContainer) {
                         for (const childLight of light.lights) {
-                            if (!childLight.parent && !rootNodes.includes(childLight)) {
-                                rootNodes.push(childLight);
+                            knownSceneNodes.add(childLight);
+                            if (!childLight.parent) {
+                                rootNodes.add(childLight);
                             }
                         }
                     }
                 }
 
-                return rootNodes;
+                return [...rootNodes];
             },
             getEntityChildren: (node) => node.getChildren(),
             getEntityDisplayInfo: (node) => {
@@ -99,10 +116,20 @@ export const NodeExplorerServiceDefinition: ServiceDefinition<[], [ISceneExplore
 
                 const parentHookToken = watcherService.watchProperty(node, "parent", () => nodeMovedObservable.notifyObservers(node));
 
+                // A node is "not in the scene" if it is a Nodes-section type but is not
+                // a known scene node. This handles nodes that were removed from the scene
+                // but still appear because a descendant is in the scene. Nodes from the
+                // !IsNodesSectionType(parent) branch are unaffected because they always
+                // come from the scene's tracking lists. Clustered light children are also
+                // unaffected because they are added to knownSceneNodes explicitly.
+                const validationError =
+                    IsNodesSectionType(node) && !knownSceneNodes.has(node) ? "This entity is not in the scene but is shown because a descendant is still in the scene." : undefined;
+
                 return {
                     get name() {
                         return node.name || `Unnamed ${node.getClassName()}`;
                     },
+                    validationError,
                     onChange: onChangeObservable,
                     dispose: () => {
                         nameHookToken.dispose();
@@ -159,11 +186,31 @@ export const NodeExplorerServiceDefinition: ServiceDefinition<[], [ISceneExplore
                     if (draggedNode.parent === targetNode) {
                         return;
                     }
+                    const nodeScene = draggedNode.getScene();
+                    const oldParent = draggedNode.parent;
                     // Use setParent for TransformNodes to preserve world transform
                     if (draggedNode instanceof TransformNode) {
+                        // setParent recomputes local position/rotation/scaling to
+                        // preserve the world transform, so capture those alongside
+                        // the parent change to round-trip the reparent on reload.
+                        const oldPosition = draggedNode.position.clone();
+                        const oldRotation = draggedNode.rotation.clone();
+                        const oldRotationQuaternion = draggedNode.rotationQuaternion ? draggedNode.rotationQuaternion.clone() : null;
+                        const oldScaling = draggedNode.scaling.clone();
+
                         draggedNode.setParent(targetNode);
+
+                        RecordEntityPropertyOverride(nodeScene, draggedNode, "parent", targetNode, oldParent);
+                        RecordEntityPropertyOverride(nodeScene, draggedNode, "position", draggedNode.position, oldPosition);
+                        if (draggedNode.rotationQuaternion) {
+                            RecordEntityPropertyOverride(nodeScene, draggedNode, "rotationQuaternion", draggedNode.rotationQuaternion, oldRotationQuaternion);
+                        } else {
+                            RecordEntityPropertyOverride(nodeScene, draggedNode, "rotation", draggedNode.rotation, oldRotation);
+                        }
+                        RecordEntityPropertyOverride(nodeScene, draggedNode, "scaling", draggedNode.scaling, oldScaling);
                     } else {
                         draggedNode.parent = targetNode;
+                        RecordEntityPropertyOverride(nodeScene, draggedNode, "parent", targetNode, oldParent);
                     }
                 },
             },
@@ -218,7 +265,9 @@ export const NodeExplorerServiceDefinition: ServiceDefinition<[], [ISceneExplore
                         return !mesh.isVisible;
                     },
                     set isEnabled(enabled: boolean) {
+                        const oldValue = mesh.isVisible;
                         mesh.isVisible = !enabled;
+                        RecordEntityPropertyOverride(mesh.getScene(), mesh, "isVisible", mesh.isVisible, oldValue);
                     },
                     onChange: onChangeObservable,
                     dispose: () => {
@@ -237,9 +286,18 @@ export const NodeExplorerServiceDefinition: ServiceDefinition<[], [ISceneExplore
             getCommand: (camera) => {
                 const scene = camera.getScene();
                 const onChangeObservable = new Observable<void>();
-                const activeCameraChangedObserver = scene.onActiveCameraChanged.add(() => {
-                    onChangeObservable.notifyObservers();
-                });
+
+                // Render target rendering transiently reassigns scene.activeCamera (potentially every frame), so defer
+                // the check to a microtask (letting mid-frame swaps settle) and only notify on real active-state changes.
+                let lastIsActive = getActiveCamera() === camera;
+                const notifyIfActiveStateChanged = () => {
+                    const isActive = getActiveCamera() === camera;
+                    if (isActive !== lastIsActive) {
+                        lastIsActive = isActive;
+                        onChangeObservable.notifyObservers();
+                    }
+                };
+                const activeCameraChangedObserver = scene.onActiveCameraChanged.add(() => queueMicrotask(notifyIfActiveStateChanged));
 
                 return {
                     type: "toggle",
@@ -270,7 +328,7 @@ export const NodeExplorerServiceDefinition: ServiceDefinition<[], [ISceneExplore
                                     if (updated) {
                                         activeCamera?.detachControl();
                                         camera.attachControl(true);
-                                        onChangeObservable.notifyObservers();
+                                        notifyIfActiveStateChanged();
                                     }
                                 })(scene.frameGraph);
                             } else {

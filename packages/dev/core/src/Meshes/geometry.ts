@@ -1,30 +1,28 @@
-import type { Nullable, FloatArray, DataArray, IndicesArray } from "../types";
-import type { Scene } from "../scene";
-import type { Vector2 } from "../Maths/math.vector";
-import { Vector3 } from "../Maths/math.vector";
-import { Color4 } from "../Maths/math.color";
-import type { IGetSetVerticesData } from "../Meshes/mesh.vertexData";
-import { VertexData } from "../Meshes/mesh.vertexData";
-import { VertexBuffer } from "../Buffers/buffer";
+import { type Nullable, type FloatArray, type DataArray, type IndicesArray } from "../types";
+import { type Scene } from "../scene";
+import { type Vector2, Vector3 } from "../Maths/math.vector.pure";
+import { Color4 } from "../Maths/math.color.pure";
+import { type IGetSetVerticesData, VertexData } from "../Meshes/mesh.vertexData";
+import { VertexBuffer, type Buffer } from "../Buffers/buffer.pure";
 import { SubMesh } from "../Meshes/subMesh";
-import type { AbstractMesh } from "../Meshes/abstractMesh";
-import type { Effect } from "../Materials/effect";
+import { type AbstractMesh } from "../Meshes/abstractMesh";
+import { type Effect } from "../Materials/effect";
 import { SceneLoaderFlags } from "../Loading/sceneLoaderFlags";
 import { BoundingInfo } from "../Culling/boundingInfo";
 import { Constants } from "../Engines/constants";
-import { Tools } from "../Misc/tools";
+import { Tools } from "../Misc/tools.pure";
+import { Logger } from "../Misc/logger";
 import { Tags } from "../Misc/tags";
-import type { DataBuffer } from "../Buffers/dataBuffer";
+import { type DataBuffer } from "../Buffers/dataBuffer";
 import { extractMinAndMax } from "../Maths/math.functions";
 import { EngineStore } from "../Engines/engineStore";
 import { useOpenGLOrientationForUV } from "../Compat/compatibilityOptions";
 
-import type { Mesh } from "../Meshes/mesh";
-import type { Buffer } from "../Buffers/buffer";
-import type { AbstractEngine } from "../Engines/abstractEngine";
-import type { ThinEngine } from "../Engines/thinEngine";
+import { type Mesh } from "../Meshes/mesh";
+import { type AbstractEngine } from "../Engines/abstractEngine";
+import { type ThinEngine } from "../Engines/thinEngine";
 import { CopyFloatData, GetTypedArrayData } from "../Buffers/bufferUtils";
-import type { IAssetContainer } from "core/IAssetContainer";
+import { type IAssetContainer } from "core/IAssetContainer";
 
 /**
  * Class used to store geometry data (vertex buffers + index buffer)
@@ -279,12 +277,14 @@ export class Geometry implements IGetSetVerticesData {
 
     /**
      * Removes a specific vertex data
+     * Invalidates cached WebGPU draws that may reference the removed buffer.
      * @param kind defines the data kind (Position, normal, etc...)
      */
     public removeVerticesData(kind: string) {
         if (this._vertexBuffers[kind]) {
             this._vertexBuffers[kind].dispose();
             delete this._vertexBuffers[kind];
+            this._invalidateVertexBuffers();
         }
 
         if (this._vertexArrayObjects) {
@@ -294,6 +294,7 @@ export class Geometry implements IGetSetVerticesData {
 
     /**
      * Affect a vertex buffer to the geometry. the vertexBuffer.getKind() function is used to determine where to store the data
+     * Invalidates cached WebGPU draws so they use the new vertex buffer.
      * @param buffer defines the vertex buffer to use
      * @param totalVertices defines the total number of vertices for position kind (could be null)
      * @param disposeExistingBuffer disposes the existing buffer, if any (default: true)
@@ -331,6 +332,7 @@ export class Geometry implements IGetSetVerticesData {
             }
         }
 
+        this._invalidateVertexBuffers();
         this._notifyUpdate(kind);
     }
 
@@ -338,6 +340,7 @@ export class Geometry implements IGetSetVerticesData {
      * Update a specific vertex buffer
      * This function will directly update the underlying DataBuffer according to the passed numeric array or Float32Array
      * It will do nothing if the buffer is not updatable
+     * Invalidates cached WebGPU draws if buffer alignment recreates the GPU buffer.
      * @param kind defines the data kind (Position, normal, etc...)
      * @param data defines the data to use
      * @param offset defines the offset in the target buffer where to store the data
@@ -350,13 +353,18 @@ export class Geometry implements IGetSetVerticesData {
             return;
         }
 
+        const alignedBuffer = vertexBuffer._alignedBuffer;
         vertexBuffer.updateDirectly(data, offset, useBytes);
+        if (vertexBuffer._alignedBuffer !== alignedBuffer) {
+            this._invalidateVertexBuffers();
+        }
         this._notifyUpdate(kind);
     }
 
     /**
      * Update a specific vertex buffer
      * This function will create a new buffer if the current one is not updatable
+     * Invalidates cached WebGPU draws if buffer alignment recreates the GPU buffer.
      * @param kind defines the data kind (Position, normal, etc...)
      * @param data defines the data to use
      * @param updateExtends defines if the geometry extends must be recomputed (false by default)
@@ -368,7 +376,11 @@ export class Geometry implements IGetSetVerticesData {
             return;
         }
 
+        const alignedBuffer = vertexBuffer._alignedBuffer;
         vertexBuffer.update(data);
+        if (vertexBuffer._alignedBuffer !== alignedBuffer) {
+            this._invalidateVertexBuffers();
+        }
 
         if (kind === VertexBuffer.PositionKind) {
             this._updateBoundingInfo(updateExtends, data);
@@ -821,6 +833,22 @@ export class Geometry implements IGetSetVerticesData {
         mesh.synchronizeInstances();
     }
 
+    private _invalidateVertexBuffers(): void {
+        if (!this._engine.isWebGPU) {
+            return;
+        }
+
+        // Render bundles retain buffer bindings even when the vertex layout does not change.
+        for (const mesh of this._meshes) {
+            if (!mesh.subMeshes) {
+                continue;
+            }
+            for (const subMesh of mesh.subMeshes) {
+                subMesh._invalidateVertexBuffers();
+            }
+        }
+    }
+
     private _notifyUpdate(kind?: string) {
         if (this.onGeometryUpdated) {
             this.onGeometryUpdated(this, kind);
@@ -863,10 +891,13 @@ export class Geometry implements IGetSetVerticesData {
         }
 
         scene.addPendingData(this);
-        scene._loadFile(
-            this.delayLoadingFile,
-            (data) => {
+        void (async () => {
+            try {
+                const data = await scene._loadDelayedFileAsync(this.delayLoadingFile!, false, true);
+
                 if (!this._delayLoadingFunction) {
+                    // The geometry was disposed while the load was in flight; still release the pending data so the scene can become ready.
+                    scene.removePendingData(this);
                     return;
                 }
 
@@ -886,10 +917,16 @@ export class Geometry implements IGetSetVerticesData {
                 if (onLoaded) {
                     onLoaded();
                 }
-            },
-            undefined,
-            true
-        );
+            } catch (error) {
+                // Remove the pending data so the scene can still become ready.
+                // The state is intentionally left as LOADING so a persistently failing file is not re-fetched every frame.
+                scene.removePendingData(this);
+                // Don't log when the scene is being disposed: in-flight requests are aborted as part of normal teardown.
+                if (!scene.isDisposed) {
+                    Logger.Error(`Unable to delay load geometry "${this.id}" from "${this.delayLoadingFile}": ${error}`);
+                }
+            }
+        })();
     }
 
     /**

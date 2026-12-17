@@ -1,12 +1,12 @@
-import type { ComponentType, FunctionComponent } from "react";
+import { type ComponentType, type FunctionComponent, useRef, useState } from "react";
 
-import type { BaseTexture } from "core/index";
-import type { DropdownOption } from "shared-ui-components/fluent/primitives/dropdown";
-import type { TextureEditorProps } from "../../textureEditor/textureEditor";
-import type { TexturePreviewImperativeRef } from "./texturePreview";
+import { type BaseTexture } from "core/index";
+import { type DropdownOption } from "shared-ui-components/fluent/primitives/dropdown";
+import { type TextureEditorProps } from "../../textureEditor/textureEditor";
+import { BabylonTextureEditorSource } from "../../textureEditor/textureEditorSource";
+import { type TexturePreviewImperativeRef, TexturePreview } from "./texturePreview";
 
 import { EditRegular } from "@fluentui/react-icons";
-import { useRef } from "react";
 
 import { Constants } from "core/Engines/constants";
 import { Texture } from "core/Materials/Textures/texture";
@@ -23,7 +23,6 @@ import { TextureUpload } from "shared-ui-components/fluent/hoc/textureUpload";
 import { useProperty } from "../../../hooks/compoundPropertyHooks";
 import { BoundProperty } from "../boundProperty";
 import { FindTextureFormat, FindTextureType } from "./textureFormatUtils";
-import { TexturePreview } from "./texturePreview";
 
 export const BaseTexturePreviewProperties: FunctionComponent<{ texture: BaseTexture; textureEditor: ComponentType<TextureEditorProps> }> = (props) => {
     // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -32,14 +31,24 @@ export const BaseTexturePreviewProperties: FunctionComponent<{ texture: BaseText
     const texturePreviewImperativeRef = useRef<TexturePreviewImperativeRef>(null);
 
     const childWindow = useRef<ChildWindow>(null);
+    const [editorSource, setEditorSource] = useState<BabylonTextureEditorSource | null>(null);
+    const [isEditorOpen, setIsEditorOpen] = useState(false);
 
     return (
         <>
             <TexturePreview imperativeRef={texturePreviewImperativeRef} texture={texture} />
             <TextureUpload texture={texture} />
-            <ButtonLine label="Edit Texture" onClick={() => childWindow.current?.open()} icon={EditRegular} />
-            <ChildWindow id="Texture Editor" imperativeRef={childWindow}>
-                <TextureEditor texture={texture} onUpdate={async () => await texturePreviewImperativeRef.current?.refresh()} />
+            <ButtonLine
+                label="Edit Texture"
+                onClick={() => {
+                    setEditorSource(new BabylonTextureEditorSource(texture));
+                    childWindow.current?.open();
+                }}
+                icon={EditRegular}
+            />
+            {/* Reopening fires close for the replaced popup and then open for the new one, so render based on the latest open state. */}
+            <ChildWindow id="Texture Editor" imperativeRef={childWindow} onOpenChange={setIsEditorOpen}>
+                {isEditorOpen && editorSource && <TextureEditor source={editorSource} onUpdate={async () => await texturePreviewImperativeRef.current?.refresh()} />}
             </ChildWindow>
         </>
     );
@@ -103,7 +112,7 @@ export const BaseTextureCharacteristicProperties: FunctionComponent<{ texture: B
             <BooleanBadgePropertyLine label="Compressed" value={displayFormat?.compressed ?? false} />
             <BooleanBadgePropertyLine label="sRGB Buffers" value={useSRGBBuffer ?? false} />
             <BoundProperty component={BooleanBadgePropertyLine} label="Gamma Space" target={texture} propertyKey="gammaSpace" />
-            <BoundProperty component={BooleanBadgePropertyLine} label="Has Alpha" target={texture} propertyKey="hasAlpha" />
+            <BoundProperty component={SwitchPropertyLine} label="Has Alpha" target={texture} propertyKey="hasAlpha" />
             <BoundProperty component={SwitchPropertyLine} label="Alpha from RGB" target={texture} propertyKey="getAlphaFromRGB" />
             <BooleanBadgePropertyLine label="3D" value={texture.is3D} />
             <BooleanBadgePropertyLine label="2D Array" value={texture.is2DArray} />

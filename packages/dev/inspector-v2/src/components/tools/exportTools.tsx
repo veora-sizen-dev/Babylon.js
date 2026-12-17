@@ -2,19 +2,18 @@ import { NumberDropdownPropertyLine } from "shared-ui-components/fluent/hoc/prop
 import { SceneSerializer } from "core/Misc/sceneSerializer";
 import { Tools } from "core/Misc/tools";
 import { EnvironmentTextureTools } from "core/Misc/environmentTextureTools";
-import type { CubeTexture } from "core/Materials/Textures/cubeTexture";
+import { type CubeTexture } from "core/Materials/Textures/cubeTexture";
 import { Logger } from "core/Misc/logger";
-import { useCallback, useState } from "react";
-import type { FunctionComponent } from "react";
-import type { Scene } from "core/scene";
+import { useCallback, useState, type FunctionComponent } from "react";
+import { type Scene } from "core/scene";
 import { ButtonLine } from "shared-ui-components/fluent/hoc/buttonLine";
 import { useProperty } from "../../hooks/compoundPropertyHooks";
 import { SyncedSliderPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/syncedSliderPropertyLine";
-import type { Node } from "core/node";
+import { type Node } from "core/node";
 import { Mesh } from "core/Meshes/mesh";
-import type { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
-import type { StandardMaterial } from "core/Materials/standardMaterial";
-import type { BackgroundMaterial } from "core/Materials/Background/backgroundMaterial";
+import { type PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { type StandardMaterial } from "core/Materials/standardMaterial";
+import { type BackgroundMaterial } from "core/Materials/Background/backgroundMaterial";
 import { Texture } from "core/Materials/Textures/texture";
 import { Camera } from "core/Cameras/camera";
 import { Light } from "core/Lights/light";
@@ -115,6 +114,7 @@ interface IGltfExportOptionsState {
     exportSkyboxes: boolean;
     exportCameras: boolean;
     exportLights: boolean;
+    exportUnusedUVs: boolean;
     dracoCompression: boolean;
 }
 
@@ -129,6 +129,7 @@ export const ExportGltfTools = MakeLazyComponent(async () => {
             exportSkyboxes: false,
             exportCameras: false,
             exportLights: false,
+            exportUnusedUVs: false,
             dracoCompression: false,
         });
 
@@ -172,6 +173,7 @@ export const ExportGltfTools = MakeLazyComponent(async () => {
             try {
                 const glb = await GLTF2Export.GLBAsync(props.scene, "scene", {
                     meshCompressionMethod: gltfExportOptions.dracoCompression ? "Draco" : undefined,
+                    exportUnusedUVs: gltfExportOptions.exportUnusedUVs,
                     shouldExportNode: (node) => shouldExport(node),
                 });
                 glb.downloadFiles();
@@ -212,6 +214,13 @@ export const ExportGltfTools = MakeLazyComponent(async () => {
                     description="Whether to export lights in the scene."
                     value={gltfExportOptions.exportLights}
                     onChange={(checked: boolean) => setGltfExportOptions({ ...gltfExportOptions, exportLights: checked })}
+                />
+                <SwitchPropertyLine
+                    key="GLTFExportUnusedUVs"
+                    label="Export Unused UVs"
+                    description="Whether to export vertex UVs that are not used by a material."
+                    value={gltfExportOptions.exportUnusedUVs}
+                    onChange={(checked: boolean) => setGltfExportOptions({ ...gltfExportOptions, exportUnusedUVs: checked })}
                 />
                 <SwitchPropertyLine
                     key="GLTFDracoCompression"

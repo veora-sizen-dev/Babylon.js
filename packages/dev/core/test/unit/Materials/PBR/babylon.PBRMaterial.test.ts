@@ -1,7 +1,14 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Animation } from "core/Animations";
-import type { Engine } from "core/Engines";
-import { NullEngine } from "core/Engines";
+import { type Engine, NullEngine } from "core/Engines";
 import { ImageProcessingConfiguration, PBRMaterial, RenderTargetTexture, Texture } from "core/Materials";
+import { PBRMetallicRoughnessMaterial } from "core/Materials/PBR/pbrMetallicRoughnessMaterial";
+import { PBRSpecularGlossinessMaterial } from "core/Materials/PBR/pbrSpecularGlossinessMaterial";
+import { type PBRMaterialDefines } from "core/Materials/PBR/pbrBaseMaterial";
+import { MaterialFlags } from "core/Materials/materialFlags";
+import { Material } from "core/Materials/material";
+import { VertexBuffer } from "core/Buffers/buffer";
+import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { PrePassRenderer } from "core/Rendering";
 import "core/Rendering/prePassRendererSceneComponent";
 import "core/Rendering/subSurfaceSceneComponent";
@@ -20,6 +27,277 @@ describe("PBRMaterial", () => {
             lockstepMaxSteps: 1,
         });
         scene = new Scene(subject);
+    });
+
+    describe("bent normal texture", () => {
+        afterEach(() => {
+            vi.restoreAllMocks();
+            scene.dispose();
+            subject.dispose();
+        });
+
+        it("tracks, animates, clones and serializes the texture on PBR materials", () => {
+            const material = new PBRMaterial("bent", scene);
+            const texture = new Texture("bentNormals.png", scene);
+            texture.level = 0.45;
+            texture.animations = [new Animation("bend", "level", 1, Animation.ANIMATIONTYPE_FLOAT, Animation.ANIMATIONLOOPMODE_CYCLE)];
+            texture.animations[0].setKeys([{ frame: 0, value: 1 }]);
+            material.bentNormalTexture = texture;
+
+            expect(material.hasTexture(texture)).toBe(true);
+            expect(material.getActiveTextures()).toContain(texture);
+            expect(material.getAnimatables()).toContain(texture);
+            expect(material.serialize().bentNormalTexture.name).toBe(texture.name);
+            expect(material.serialize().bentNormalTexture.level).toBe(texture.level);
+            expect(material.clone("clone").bentNormalTexture?.level).toBe(texture.level);
+            const parsed = PBRMaterial.Parse(material.serialize(), scene, "");
+            expect(parsed.bentNormalTexture?.name).toBe(texture.name);
+            expect(parsed.bentNormalTexture?.level).toBe(texture.level);
+
+            const dispose = vi.spyOn(texture, "dispose");
+            material.dispose(false, true);
+            expect(dispose).toHaveBeenCalledOnce();
+        });
+
+        it.each([
+            ["metallic-roughness", PBRMetallicRoughnessMaterial],
+            ["specular-glossiness", PBRSpecularGlossinessMaterial],
+        ] as const)("round-trips the texture on %s materials", (_name, MaterialType) => {
+            const material = new MaterialType("bent", scene);
+            material.bentNormalTexture = new Texture("bentNormals.png", scene);
+            material.bentNormalTexture.level = 0.45;
+
+            expect(material.serialize().bentNormalTexture.name).toBe(material.bentNormalTexture.name);
+            expect(material.clone("clone").bentNormalTexture?.level).toBe(material.bentNormalTexture.level);
+            const parsed = MaterialType.Parse(material.serialize(), scene, "");
+            expect(parsed.bentNormalTexture?.name).toBe(material.bentNormalTexture.name);
+            expect(parsed.bentNormalTexture?.level).toBe(material.bentNormalTexture.level);
+        });
+
+        it("does not dispose a shared bent map by default", () => {
+            const material = new PBRMaterial("bent", scene);
+            material.bentNormalTexture = new Texture(null, scene);
+            const dispose = vi.spyOn(material.bentNormalTexture, "dispose");
+
+            material.dispose();
+
+            expect(dispose).not.toHaveBeenCalled();
+        });
+
+        it.each(["reflection", "AO", "unlit", "derivatives", "bent flag", "reflection flag", "ambient flag", "textures"] as const)(
+            "does not wait for an unused bent map: %s",
+            (inactiveReason) => {
+                subject.getCaps().standardDerivatives = true;
+                const material = new PBRMaterial("bent", scene);
+                const mesh = CreatePlane("plane", {}, scene);
+                mesh.material = material;
+                material.bentNormalTexture = new Texture(null, scene);
+                material.ambientTexture = new Texture(null, scene);
+                scene.environmentTexture = new RenderTargetTexture("environment", 16, scene);
+                vi.spyOn(material.ambientTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+                vi.spyOn(scene.environmentTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+                const bentReady = vi.spyOn(material.bentNormalTexture, "isReadyOrNotBlocking").mockReturnValue(false);
+
+                switch (inactiveReason) {
+                    case "reflection":
+                        scene.environmentTexture = null;
+                        break;
+                    case "AO":
+                        material.ambientTexture = null;
+                        break;
+                    case "unlit":
+                        material.unlit = true;
+                        break;
+                    case "derivatives":
+                        subject.getCaps().standardDerivatives = false;
+                        break;
+                    case "bent flag":
+                        vi.spyOn(MaterialFlags, "BentNormalTextureEnabled", "get").mockReturnValue(false);
+                        break;
+                    case "reflection flag":
+                        vi.spyOn(MaterialFlags, "ReflectionTextureEnabled", "get").mockReturnValue(false);
+                        break;
+                    case "ambient flag":
+                        vi.spyOn(MaterialFlags, "AmbientTextureEnabled", "get").mockReturnValue(false);
+                        break;
+                    case "textures":
+                        scene.texturesEnabled = false;
+                        break;
+                }
+
+                material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+                expect(bentReady).not.toHaveBeenCalled();
+                expect((mesh.subMeshes[0].materialDefines as PBRMaterialDefines).BENTNORMAL).toBe(false);
+            }
+        );
+
+        it.each(["ambient", "metallic"] as const)("waits for the bent map when %s AO and reflections are active", (source) => {
+            subject.getCaps().standardDerivatives = true;
+            const material = new PBRMaterial("bent", scene);
+            const mesh = CreatePlane("plane", {}, scene);
+            mesh.material = material;
+            material.bentNormalTexture = new Texture(null, scene);
+            scene.environmentTexture = new RenderTargetTexture("environment", 16, scene);
+            if (source === "ambient") {
+                material.ambientTexture = new Texture(null, scene);
+                vi.spyOn(material.ambientTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            } else {
+                material.metallicTexture = new Texture(null, scene);
+                material.useAmbientOcclusionFromMetallicTextureRed = true;
+            }
+            const bentReady = vi.spyOn(material.bentNormalTexture, "isReadyOrNotBlocking").mockReturnValue(false);
+
+            expect(material.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(false);
+            expect(bentReady).toHaveBeenCalledOnce();
+        });
+
+        it("updates the bent define when AO sources and scene textures change", () => {
+            subject.getCaps().standardDerivatives = true;
+            const material = new PBRMaterial("bent", scene);
+            const mesh = CreatePlane("plane", {}, scene);
+            mesh.material = material;
+            material.bentNormalTexture = new Texture(null, scene);
+            material.metallicTexture = new Texture(null, scene);
+            scene.environmentTexture = new RenderTargetTexture("environment", 16, scene);
+            for (const texture of [material.bentNormalTexture, material.metallicTexture, scene.environmentTexture]) {
+                vi.spyOn(texture, "isReadyOrNotBlocking").mockReturnValue(true);
+            }
+            const subMesh = mesh.subMeshes[0];
+            const bentEnabled = () => {
+                scene.incrementRenderId();
+                material.isReadyForSubMesh(mesh, subMesh);
+                return (subMesh.materialDefines as PBRMaterialDefines).BENTNORMAL;
+            };
+
+            expect(bentEnabled()).toBe(false);
+            material.useAmbientOcclusionFromMetallicTextureRed = true;
+            expect(bentEnabled()).toBe(true);
+            material.useAmbientOcclusionFromMetallicTextureRed = false;
+            expect(bentEnabled()).toBe(false);
+            material.ambientTexture = material.metallicTexture;
+            expect(bentEnabled()).toBe(true);
+            scene.texturesEnabled = false;
+            expect(bentEnabled()).toBe(false);
+        });
+
+        it("re-evaluates the bent map when unlit toggles", () => {
+            subject.getCaps().standardDerivatives = true;
+            const material = new PBRMaterial("bent", scene);
+            material.unlit = true;
+            const mesh = CreatePlane("plane", {}, scene);
+            mesh.material = material;
+            material.bentNormalTexture = new Texture(null, scene);
+            material.ambientTexture = new Texture(null, scene);
+            scene.environmentTexture = new RenderTargetTexture("environment", 16, scene);
+            vi.spyOn(material.ambientTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            vi.spyOn(scene.environmentTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            const bentReady = vi.spyOn(material.bentNormalTexture, "isReadyOrNotBlocking").mockReturnValue(false);
+            const subMesh = mesh.subMeshes[0];
+            const defines = () => subMesh.materialDefines as PBRMaterialDefines;
+            const isReady = () => {
+                scene.incrementRenderId();
+                return material.isReadyForSubMesh(mesh, subMesh);
+            };
+
+            isReady();
+            expect(bentReady).not.toHaveBeenCalled();
+            expect(defines().BENTNORMAL).toBe(false);
+
+            material.unlit = false;
+            expect(isReady()).toBe(false);
+            expect(bentReady).toHaveBeenCalled();
+
+            bentReady.mockReturnValue(true);
+            isReady();
+            expect(defines().BENTNORMAL).toBe(true);
+            expect(defines().UNLIT).toBe(false);
+
+            material.unlit = true;
+            bentReady.mockClear();
+            isReady();
+            expect(defines().BENTNORMAL).toBe(false);
+            expect(defines().UNLIT).toBe(true);
+            expect(bentReady).not.toHaveBeenCalled();
+        });
+
+        it("keeps unlit toggles unchanged without a bent map", () => {
+            const material = new PBRMaterial("unlit", scene);
+            material.unlit = true;
+            const mesh = CreatePlane("plane", {}, scene);
+            mesh.material = material;
+            const subMesh = mesh.subMeshes[0];
+            const defines = () => subMesh.materialDefines as PBRMaterialDefines;
+
+            material.isReadyForSubMesh(mesh, subMesh);
+            expect(defines().UNLIT).toBe(true);
+            material.unlit = false;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, subMesh);
+            expect(defines().UNLIT).toBe(false);
+            expect(defines().BENTNORMAL).toBe(false);
+        });
+
+        it.each([Material.WireFrameFillMode, Material.PointFillMode, Material.LineListDrawMode, Material.PointListDrawMode])(
+            "re-evaluates bent readiness when normal-less fill mode %s changes",
+            (fillMode) => {
+                subject.getCaps().standardDerivatives = true;
+                const material = new PBRMaterial("bent", scene);
+                material.fillMode = fillMode;
+                const mesh = CreatePlane("plane", {}, scene);
+                mesh.removeVerticesData(VertexBuffer.NormalKind);
+                mesh.material = material;
+                material.bentNormalTexture = new Texture(null, scene);
+                material.ambientTexture = new Texture(null, scene);
+                scene.environmentTexture = new RenderTargetTexture("environment", 16, scene);
+                vi.spyOn(material.ambientTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+                vi.spyOn(scene.environmentTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+                const bentReady = vi.spyOn(material.bentNormalTexture, "isReadyOrNotBlocking").mockReturnValue(false);
+                const subMesh = mesh.subMeshes[0];
+                const defines = () => subMesh.materialDefines as PBRMaterialDefines;
+                const isReady = () => {
+                    scene.incrementRenderId();
+                    return material.isReadyForSubMesh(mesh, subMesh);
+                };
+
+                isReady();
+                expect(material.unlit).toBe(false);
+                expect(defines().UNLIT).toBe(true);
+                expect(defines().BENTNORMAL).toBe(false);
+                expect(bentReady).not.toHaveBeenCalled();
+
+                material.fillMode = Material.TriangleFillMode;
+                expect(isReady()).toBe(false);
+                expect(bentReady).toHaveBeenCalled();
+                bentReady.mockReturnValue(true);
+                isReady();
+                expect(defines().UNLIT).toBe(false);
+                expect(defines().BENTNORMAL).toBe(true);
+
+                material.fillMode = fillMode;
+                bentReady.mockReturnValue(false).mockClear();
+                isReady();
+                expect(defines().UNLIT).toBe(true);
+                expect(defines().BENTNORMAL).toBe(false);
+                expect(bentReady).not.toHaveBeenCalled();
+            }
+        );
+
+        it.each([Material.WireFrameFillMode, Material.PointFillMode])("still waits for bent maps on lit fill mode %s with normals", (fillMode) => {
+            subject.getCaps().standardDerivatives = true;
+            const material = new PBRMaterial("bent", scene);
+            material.fillMode = fillMode;
+            const mesh = CreatePlane("plane", {}, scene);
+            mesh.material = material;
+            material.bentNormalTexture = new Texture(null, scene);
+            material.ambientTexture = new Texture(null, scene);
+            scene.environmentTexture = new RenderTargetTexture("environment", 16, scene);
+            vi.spyOn(material.ambientTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            vi.spyOn(scene.environmentTexture, "isReadyOrNotBlocking").mockReturnValue(true);
+            const bentReady = vi.spyOn(material.bentNormalTexture, "isReadyOrNotBlocking").mockReturnValue(false);
+
+            expect(material.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(false);
+            expect(bentReady).toHaveBeenCalledOnce();
+        });
     });
 
     describe("getAnimatables", () => {
@@ -276,7 +554,7 @@ describe("PBRMaterial", () => {
         it("should enable subSurfaceConfiguration when PrePassRenderer supported (WebGL2)", () => {
             expect(scene.subSurfaceConfiguration?.enabled).toBeFalsy();
 
-            jest.spyOn(PrePassRenderer.prototype, "isSupported", "get").mockReturnValue(true);
+            vi.spyOn(PrePassRenderer.prototype, "isSupported", "get").mockReturnValue(true);
 
             material.subSurface.isScatteringEnabled = true;
             material.setPrePassRenderer();
@@ -293,59 +571,59 @@ describe("PBRMaterial", () => {
         });
 
         describe("textures disposal", () => {
-            let albedoTextureDisposeSpy: jest.MockInstance<void, []>;
-            let ambientTextureDisposeSpy: jest.MockInstance<void, []>;
-            let opacityTextureDisposeSpy: jest.MockInstance<void, []>;
-            let reflectionTextureDisposeSpy: jest.MockInstance<void, []>;
-            let emissiveTextureDisposeSpy: jest.MockInstance<void, []>;
-            let reflectivityTextureDisposeSpy: jest.MockInstance<void, []>;
-            let metallicTextureDisposeSpy: jest.MockInstance<void, []>;
-            let metallicReflectanceTextureDisposeSpy: jest.MockInstance<void, []>;
-            let reflectanceTextureDisposeSpy: jest.MockInstance<void, []>;
-            let microSurfaceTextureDisposeSpy: jest.MockInstance<void, []>;
-            let bumpTextureDisposeSpy: jest.MockInstance<void, []>;
-            let lightmapTextureDisposeSpy: jest.MockInstance<void, []>;
-            let refractionTextureDisposeSpy: jest.MockInstance<void, []>;
+            let albedoTextureDisposeSpy: MockInstance;
+            let ambientTextureDisposeSpy: MockInstance;
+            let opacityTextureDisposeSpy: MockInstance;
+            let reflectionTextureDisposeSpy: MockInstance;
+            let emissiveTextureDisposeSpy: MockInstance;
+            let reflectivityTextureDisposeSpy: MockInstance;
+            let metallicTextureDisposeSpy: MockInstance;
+            let metallicReflectanceTextureDisposeSpy: MockInstance;
+            let reflectanceTextureDisposeSpy: MockInstance;
+            let microSurfaceTextureDisposeSpy: MockInstance;
+            let bumpTextureDisposeSpy: MockInstance;
+            let lightmapTextureDisposeSpy: MockInstance;
+            let refractionTextureDisposeSpy: MockInstance;
 
             beforeEach(() => {
                 material.albedoTexture = new Texture("texture.jpg", scene);
-                albedoTextureDisposeSpy = jest.spyOn(material.albedoTexture, "dispose");
+                albedoTextureDisposeSpy = vi.spyOn(material.albedoTexture, "dispose");
 
                 material.ambientTexture = new Texture("texture.jpg", scene);
-                ambientTextureDisposeSpy = jest.spyOn(material.ambientTexture, "dispose");
+                ambientTextureDisposeSpy = vi.spyOn(material.ambientTexture, "dispose");
 
                 material.opacityTexture = new Texture("texture.jpg", scene);
-                opacityTextureDisposeSpy = jest.spyOn(material.opacityTexture, "dispose");
+                opacityTextureDisposeSpy = vi.spyOn(material.opacityTexture, "dispose");
 
                 material.reflectionTexture = new Texture("texture.jpg", scene);
-                reflectionTextureDisposeSpy = jest.spyOn(material.reflectionTexture, "dispose");
+                reflectionTextureDisposeSpy = vi.spyOn(material.reflectionTexture, "dispose");
 
                 material.emissiveTexture = new Texture("texture.jpg", scene);
-                emissiveTextureDisposeSpy = jest.spyOn(material.emissiveTexture, "dispose");
+                emissiveTextureDisposeSpy = vi.spyOn(material.emissiveTexture, "dispose");
 
                 material.reflectivityTexture = new Texture("texture.jpg", scene);
-                reflectivityTextureDisposeSpy = jest.spyOn(material.reflectivityTexture, "dispose");
+                reflectivityTextureDisposeSpy = vi.spyOn(material.reflectivityTexture, "dispose");
 
                 material.metallicTexture = new Texture("texture.jpg", scene);
-                metallicTextureDisposeSpy = jest.spyOn(material.metallicTexture, "dispose");
+                metallicTextureDisposeSpy = vi.spyOn(material.metallicTexture, "dispose");
 
                 material.metallicReflectanceTexture = new Texture("texture.jpg", scene);
-                metallicReflectanceTextureDisposeSpy = jest.spyOn(material.metallicReflectanceTexture, "dispose");
+                metallicReflectanceTextureDisposeSpy = vi.spyOn(material.metallicReflectanceTexture, "dispose");
 
                 material.reflectanceTexture = new Texture("texture.jpg", scene);
-                reflectanceTextureDisposeSpy = jest.spyOn(material.reflectanceTexture, "dispose");
+                reflectanceTextureDisposeSpy = vi.spyOn(material.reflectanceTexture, "dispose");
 
                 material.microSurfaceTexture = new Texture("texture.jpg", scene);
-                microSurfaceTextureDisposeSpy = jest.spyOn(material.microSurfaceTexture, "dispose");
+                microSurfaceTextureDisposeSpy = vi.spyOn(material.microSurfaceTexture, "dispose");
 
                 material.bumpTexture = new Texture("texture.jpg", scene);
-                bumpTextureDisposeSpy = jest.spyOn(material.bumpTexture, "dispose");
+                bumpTextureDisposeSpy = vi.spyOn(material.bumpTexture, "dispose");
 
                 material.lightmapTexture = new Texture("texture.jpg", scene);
-                lightmapTextureDisposeSpy = jest.spyOn(material.lightmapTexture, "dispose");
+                lightmapTextureDisposeSpy = vi.spyOn(material.lightmapTexture, "dispose");
 
                 material.refractionTexture = new Texture("texture.jpg", scene);
-                refractionTextureDisposeSpy = jest.spyOn(material.refractionTexture, "dispose");
+                refractionTextureDisposeSpy = vi.spyOn(material.refractionTexture, "dispose");
             });
 
             it("should dispose all textures", () => {
@@ -391,8 +669,8 @@ describe("PBRMaterial", () => {
             scene.environmentBRDFTexture = texture;
             material.environmentBRDFTexture = texture;
 
-            const environmentTextureDisposeSpy = jest.spyOn(material.environmentBRDFTexture, "dispose");
-            const textureDisposeSpy = jest.spyOn(texture, "dispose");
+            const environmentTextureDisposeSpy = vi.spyOn(material.environmentBRDFTexture, "dispose");
+            const textureDisposeSpy = vi.spyOn(texture, "dispose");
 
             material.dispose(true, true);
 
@@ -405,8 +683,8 @@ describe("PBRMaterial", () => {
 
             material.environmentBRDFTexture = texture;
 
-            const environmentTextureDisposeSpy = jest.spyOn(material.environmentBRDFTexture, "dispose");
-            const textureDisposeSpy = jest.spyOn(texture, "dispose");
+            const environmentTextureDisposeSpy = vi.spyOn(material.environmentBRDFTexture, "dispose");
+            const textureDisposeSpy = vi.spyOn(texture, "dispose");
 
             material.dispose(true, true);
 
@@ -420,8 +698,8 @@ describe("PBRMaterial", () => {
             scene.environmentBRDFTexture = texture;
             material.environmentBRDFTexture = texture;
 
-            const environmentTextureDisposeSpy = jest.spyOn(material.environmentBRDFTexture, "dispose");
-            const textureDisposeSpy = jest.spyOn(texture, "dispose");
+            const environmentTextureDisposeSpy = vi.spyOn(material.environmentBRDFTexture, "dispose");
+            const textureDisposeSpy = vi.spyOn(texture, "dispose");
 
             material.dispose(true, false);
 
@@ -445,7 +723,7 @@ describe("PBRMaterial", () => {
 
             material.imageProcessingConfiguration = imageProcessingConfiguration;
 
-            const imageProcessingRemoveSpy = jest.spyOn(imageProcessingConfiguration.onUpdateParameters, "remove");
+            const imageProcessingRemoveSpy = vi.spyOn(imageProcessingConfiguration.onUpdateParameters, "remove");
 
             material.dispose();
 

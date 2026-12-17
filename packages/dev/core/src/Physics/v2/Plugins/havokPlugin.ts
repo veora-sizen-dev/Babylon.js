@@ -1,6 +1,5 @@
-/* eslint-disable @typescript-eslint/no-unsafe-return */
 /* eslint-disable @typescript-eslint/naming-convention */
-import { Matrix, Quaternion, TmpVectors, Vector3 } from "../../../Maths/math.vector";
+import { Matrix, Quaternion, TmpVectors, Vector3 } from "../../../Maths/math.vector.pure";
 import {
     PhysicsShapeType,
     PhysicsConstraintType,
@@ -11,37 +10,33 @@ import {
     PhysicsEventType,
     PhysicsPrestepType,
     PhysicsActivationControl,
+    type PhysicsShapeParameters,
+    type IPhysicsEnginePluginV2,
+    type PhysicsMassProperties,
+    type IPhysicsCollisionEvent,
+    type IBasePhysicsCollisionEvent,
+    type ConstrainedBodyPair,
 } from "../IPhysicsEnginePlugin";
-import type {
-    PhysicsShapeParameters,
-    IPhysicsEnginePluginV2,
-    PhysicsMassProperties,
-    IPhysicsCollisionEvent,
-    IBasePhysicsCollisionEvent,
-    ConstrainedBodyPair,
-} from "../IPhysicsEnginePlugin";
-import type { IRaycastQuery } from "../../physicsRaycastResult";
-import { PhysicsRaycastResult } from "../../physicsRaycastResult";
+import { type IRaycastQuery, PhysicsRaycastResult } from "../../physicsRaycastResult";
 import { Logger } from "../../../Misc/logger";
-import type { PhysicsBody } from "../physicsBody";
-import type { PhysicsConstraint, Physics6DoFConstraint } from "../physicsConstraint";
-import type { PhysicsMaterial } from "../physicsMaterial";
-import { PhysicsMaterialCombineMode } from "../physicsMaterial";
+import { type PhysicsBody } from "../physicsBody";
+import { type PhysicsConstraint, type Physics6DoFConstraint } from "../physicsConstraint";
+import { type PhysicsMaterial, PhysicsMaterialCombineMode } from "../physicsMaterial";
 import { PhysicsShape } from "../physicsShape";
 import { BoundingBox } from "../../../Culling/boundingBox";
-import type { TransformNode } from "../../../Meshes/transformNode";
-import { Mesh } from "../../../Meshes/mesh";
-import { InstancedMesh } from "../../../Meshes/instancedMesh";
-import type { Scene } from "../../../scene";
-import { VertexBuffer } from "../../../Buffers/buffer";
+import { type TransformNode } from "../../../Meshes/transformNode";
+import { Mesh } from "../../../Meshes/mesh.pure";
+import { InstancedMesh } from "../../../Meshes/instancedMesh.pure";
+import { type Scene } from "../../../scene";
+import { VertexBuffer } from "../../../Buffers/buffer.pure";
 import { BuildArray } from "../../../Misc/arrayTools";
 import { Observable } from "../../../Misc/observable";
-import type { Nullable, FloatArray } from "../../../types";
-import type { IPhysicsPointProximityQuery } from "../../physicsPointProximityQuery";
-import type { ProximityCastResult } from "../../proximityCastResult";
-import type { IPhysicsShapeProximityCastQuery } from "../../physicsShapeProximityCastQuery";
-import type { IPhysicsShapeCastQuery } from "../../physicsShapeCastQuery";
-import type { ShapeCastResult } from "../../shapeCastResult";
+import { type Nullable, type FloatArray } from "../../../types";
+import { type IPhysicsPointProximityQuery } from "../../physicsPointProximityQuery";
+import { type ProximityCastResult } from "../../proximityCastResult";
+import { type IPhysicsShapeProximityCastQuery } from "../../physicsShapeProximityCastQuery";
+import { type IPhysicsShapeCastQuery } from "../../physicsShapeCastQuery";
+import { type ShapeCastResult } from "../../shapeCastResult";
 import { FloatingOriginCurrentScene } from "../../../Materials/floatingOriginMatrixOverrides";
 declare let HK: any;
 
@@ -177,7 +172,12 @@ class MeshAccumulator {
         return { offset: bufferBegin, numObjects: nFloats };
     }
 
-    public freeBuffer(plugin: any, arr: PluginMemoryRef) {
+    /**
+     * Releases a buffer allocated in the physics plugin.
+     * @param plugin - The plugin that owns the allocation.
+     * @param arr - The plugin memory reference to release.
+     */
+    public freeBuffer(plugin: any, arr: PluginMemoryRef): void {
         plugin._free(arr.offset);
     }
 
@@ -213,10 +213,19 @@ class BodyPluginData {
         this.userMassProps = { centerOfMass: undefined, mass: undefined, inertia: undefined, inertiaOrientation: undefined };
     }
 
+    /**
+     * The Havok body identifier associated with this plugin body.
+     */
     public hpBodyId: any;
 
+    /**
+     * Offset of the body's world transform in Havok memory.
+     */
     public worldTransformOffset: number;
 
+    /**
+     * User-defined mass properties for the body.
+     */
     public userMassProps: PhysicsMassProperties;
 
     /**
@@ -236,6 +245,9 @@ class ShapePath
 */
 
 class CollisionContactPoint {
+    /**
+     * Identifier of the body involved in the contact.
+     */
     public bodyId: bigint = BigInt(0); //0,2
     //public colliderId: number = 0; //2,4
     //public shapePath: ShapePath = new ShapePath(); //4,8
@@ -245,12 +257,29 @@ class CollisionContactPoint {
 }
 
 class CollisionEvent {
+    /**
+     * Contact point on the first body.
+     */
     public contactOnA: CollisionContactPoint = new CollisionContactPoint(); //1
+    /**
+     * Contact point on the second body.
+     */
     public contactOnB: CollisionContactPoint = new CollisionContactPoint();
+    /**
+     * Impulse applied by the collision.
+     */
     public impulseApplied: number = 0;
+    /**
+     * Type of collision event reported by Havok.
+     */
     public type: number = 0;
 
-    // eslint-disable-next-line @typescript-eslint/naming-convention
+    /**
+     * Reads a collision event from Havok memory into an existing event object.
+     * @param buffer - The Havok memory buffer to read from.
+     * @param offset - The byte offset of the event data.
+     * @param eventOut - The collision event object to update.
+     */
     static readToRef(buffer: any, offset: number, eventOut: CollisionEvent) {
         const intBuf = new Int32Array(buffer, offset);
         const floatBuf = new Float32Array(buffer, offset);
@@ -268,11 +297,25 @@ class CollisionEvent {
 }
 
 class TriggerEvent {
+    /**
+     * Identifier of the first body involved in the trigger event.
+     */
     public bodyIdA: bigint = BigInt(0);
+    /**
+     * Identifier of the second body involved in the trigger event.
+     */
     public bodyIdB: bigint = BigInt(0);
+    /**
+     * Type of trigger event reported by Havok.
+     */
     public type: number = 0;
 
-    // eslint-disable-next-line @typescript-eslint/naming-convention
+    /**
+     * Reads a trigger event from Havok memory into an existing event object.
+     * @param buffer - The Havok memory buffer to read from.
+     * @param offset - The byte offset of the event data.
+     * @param eventOut - The trigger event object to update.
+     */
     static readToRef(buffer: any, offset: number, eventOut: TriggerEvent) {
         const intBuf = new Int32Array(buffer, offset);
         eventOut.type = intBuf[0];
@@ -280,12 +323,20 @@ class TriggerEvent {
         eventOut.bodyIdB = BigInt(intBuf[6]);
     }
 }
-
+/**
+ * Configuration parameters for the Havok plugin
+ */
 export interface HavokPluginParameters {
     /**
      * Maximum number of raycast hits to process
      */
     maxQueryCollectorHits?: number;
+    /**
+     * Whether to disable Havok world regions when floating origin mode is enabled.
+     * Set this when the application manages physics precision through its own rebasing system.
+     * Default is false.
+     */
+    disableWorldRegions?: boolean;
     /**
      * Radius of each floating origin world region.
      * Bodies within this radius of a world region's origin will use that world.
@@ -345,6 +396,11 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
      */
     private _worldRegions: PhysicsWorldRegion[] = [];
     /**
+     * World regions that may have become empty while removing bodies.
+     * They are released after collision and trigger notifications have completed.
+     */
+    private readonly _worldRegionsPendingRelease = new Set<PhysicsWorldRegion>();
+    /**
      * Stored gravity value to apply to new world regions.
      */
     private _currentGravity: number[] = [0, -9.81, 0];
@@ -353,6 +409,18 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
      * Bodies within this radius of a world region's origin will use that world.
      */
     private _floatingOriginWorldRadius: number = 100000;
+    /**
+     * Whether Havok world regions are disabled.
+     */
+    private _disableWorldRegions: boolean = false;
+
+    /**
+     * Whether floating origin world regions are enabled for the current scene.
+     * @returns true when the scene uses floating origin mode and world regions are not disabled
+     */
+    private _areFloatingOriginWorldRegionsEnabled(): boolean {
+        return !this._disableWorldRegions && !!FloatingOriginCurrentScene.getScene()?.floatingOriginMode;
+    }
 
     /**
      * Finds an existing world region that contains the given world position,
@@ -367,8 +435,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
      */
     private _getOrCreateWorldRegion(worldPosition: Vector3): PhysicsWorldRegion {
         // Check if floating origin mode is enabled
-        const scene = FloatingOriginCurrentScene.getScene();
-        if (!scene?.floatingOriginMode) {
+        if (!this._areFloatingOriginWorldRegionsEnabled()) {
             // When floating origin mode is disabled, use the default world region
             return this._worldRegions[0];
         }
@@ -474,17 +541,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
         pluginData.worldRegion = newRegion;
         pluginData.worldTransformOffset = this._hknp.HP_Body_GetWorldTransformOffset(pluginData.hpBodyId)[1];
 
-        // Garbage-collect the old region if it has no bodies left and it's not the default world
-        if (currentRegion !== this._worldRegions[0]) {
-            const bodyCount = this._hknp.HP_World_GetNumBodies(currentRegion.world)[1];
-            if (bodyCount === 0) {
-                this._hknp.HP_World_Release(currentRegion.world);
-                const idx = this._worldRegions.indexOf(currentRegion);
-                if (idx > 0) {
-                    this._worldRegions.splice(idx, 1);
-                }
-            }
-        }
+        this._releaseWorldRegionIfEmpty(currentRegion);
     }
 
     /**
@@ -493,8 +550,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
      * @returns null if no existing region contains it (does NOT create a new one).
      */
     private _findExistingRegion(worldPosition: Vector3): PhysicsWorldRegion | null {
-        const scene = FloatingOriginCurrentScene.getScene();
-        if (!scene?.floatingOriginMode) {
+        if (!this._areFloatingOriginWorldRegionsEnabled()) {
             return this._worldRegions[0];
         }
 
@@ -505,6 +561,31 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
             }
         }
         return null;
+    }
+
+    /**
+     * Releases a non-default world region when it no longer contains any bodies.
+     * @param worldRegion - The world region to release if empty
+     */
+    private _releaseWorldRegionIfEmpty(worldRegion: PhysicsWorldRegion): void {
+        const regionIndex = this._worldRegions.indexOf(worldRegion);
+        if (regionIndex <= 0 || this._hknp.HP_World_GetNumBodies(worldRegion.world)[1] !== 0) {
+            return;
+        }
+
+        this._hknp.HP_World_Release(worldRegion.world);
+        this._worldRegions.splice(regionIndex, 1);
+    }
+
+    /**
+     * Releases world regions that became candidates for removal while bodies were being removed.
+     * This must run after collision and trigger notifications to avoid releasing a world while its native events are being read.
+     */
+    private _releasePendingWorldRegions(): void {
+        for (const worldRegion of this._worldRegionsPendingRelease) {
+            this._releaseWorldRegionIfEmpty(worldRegion);
+        }
+        this._worldRegionsPendingRelease.clear();
     }
 
     /**
@@ -547,6 +628,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
 
         this._queryCollector = this._hknp.HP_QueryCollector_Create(1)[1];
         this.setMaxQueryCollectorHits(parameters.maxQueryCollectorHits ?? 1);
+        this._disableWorldRegions = parameters.disableWorldRegions ?? false;
         this._floatingOriginWorldRadius = parameters.floatingOriginWorldRadius ?? 100000;
     }
     /**
@@ -662,7 +744,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
         // Re-region bodies that have moved outside their current world region
         // BEFORE pre-step and stepping, so the body participates in the correct
         // world's step and its body buffer transform is valid when sync reads it.
-        if (this._worldRegions.length > 1 || FloatingOriginCurrentScene.getScene()?.floatingOriginMode) {
+        if (this._areFloatingOriginWorldRegionsEnabled()) {
             for (const physicsBody of physicsBodies) {
                 if (physicsBody._pluginDataInstances.length > 0) {
                     for (const instance of physicsBody._pluginDataInstances) {
@@ -700,6 +782,8 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
             this._notifyCollisions(region.world);
             this._notifyTriggers(region.world);
         }
+
+        this._releasePendingWorldRegions();
     }
 
     /**
@@ -775,14 +859,18 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
         if (body._pluginDataInstances && body._pluginDataInstances.length > 0) {
             for (const instance of body._pluginDataInstances) {
                 this._bodyCollisionObservable.delete(instance.hpBodyId[0]);
+                this._bodyCollisionEndedObservable.delete(instance.hpBodyId[0]);
                 this._hknp.HP_World_RemoveBody(instance.worldRegion.world, instance.hpBodyId);
                 this._bodies.delete(instance.hpBodyId[0]);
+                this._worldRegionsPendingRelease.add(instance.worldRegion);
             }
         }
         if (body._pluginData) {
             this._bodyCollisionObservable.delete(body._pluginData.hpBodyId[0]);
+            this._bodyCollisionEndedObservable.delete(body._pluginData.hpBodyId[0]);
             this._hknp.HP_World_RemoveBody(body._pluginData.worldRegion.world, body._pluginData.hpBodyId);
             this._bodies.delete(body._pluginData.hpBodyId[0]);
+            this._worldRegionsPendingRelease.add(body._pluginData.worldRegion);
         }
     }
 
@@ -892,8 +980,11 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
             const instancesToRemove = pluginInstancesCount - instancesCount;
             for (let i = 0; i < instancesToRemove; i++) {
                 const hkbody = body._pluginDataInstances.pop();
+                this._bodyCollisionObservable.delete(hkbody.hpBodyId[0]);
+                this._bodyCollisionEndedObservable.delete(hkbody.hpBodyId[0]);
                 this._bodies.delete(hkbody.hpBodyId[0]);
                 this._hknp.HP_World_RemoveBody(hkbody.worldRegion.world, hkbody.hpBodyId);
+                this._worldRegionsPendingRelease.add(hkbody.worldRegion);
                 this._hknp.HP_Body_Release(hkbody.hpBodyId);
             }
             this._createOrUpdateBodyInstances(body, motionType, matrixData, 0, instancesCount, true);
@@ -1025,17 +1116,16 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
      */
     public setShape(body: PhysicsBody, shape: Nullable<PhysicsShape>): void {
         const shapeHandle = shape && shape._pluginData ? shape._pluginData : BigInt(0);
-        if (!(body.transformNode instanceof Mesh) || !body.transformNode._thinInstanceDataStorage?.matrixData) {
-            this._hknp.HP_Body_SetShape(body._pluginData.hpBodyId, shapeHandle);
-            this._internalUpdateMassProperties(body._pluginData);
-            return;
+        const updateShape = (pluginData: BodyPluginData) => {
+            this._hknp.HP_Body_SetShape(pluginData.hpBodyId, shapeHandle);
+            this._internalUpdateMassProperties(pluginData);
+        };
+        // What the body holds decides, not its node, whose thin instances can change after the body is created:
+        // its own Havok body, those of its instances, both, or none
+        if (body._pluginData) {
+            updateShape(body._pluginData);
         }
-        const m = body.transformNode;
-        const instancesCount = m._thinInstanceDataStorage?.instancesCount ?? 0;
-        for (let i = 0; i < instancesCount; i++) {
-            this._hknp.HP_Body_SetShape(body._pluginDataInstances[i].hpBodyId, shapeHandle);
-            this._internalUpdateMassProperties(body._pluginDataInstances[i]);
-        }
+        body._pluginDataInstances?.forEach(updateShape);
     }
 
     /**
@@ -1517,7 +1607,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                 // the transform node) immediately land in the correct region with
                 // correct local coordinates, avoiding a one-frame precision glitch.
                 const pluginData = body._pluginData;
-                if (pluginData.worldRegion && (this._worldRegions.length > 1 || FloatingOriginCurrentScene.getScene()?.floatingOriginMode)) {
+                if (pluginData.worldRegion && this._areFloatingOriginWorldRegionsEnabled()) {
                     // Get world position of the node
                     const worldPos = TmpVectors.Vector3[3];
                     if (node.parent) {
@@ -1548,6 +1638,8 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                             // Update region reference and cached world transform offset
                             pluginData.worldRegion = newRegion;
                             pluginData.worldTransformOffset = this._hknp.HP_Body_GetWorldTransformOffset(pluginData.hpBodyId)[1];
+
+                            this._releaseWorldRegionIfEmpty(currentRegion);
                         }
                     }
                 }
@@ -2527,6 +2619,13 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
             raycastResult.reset(from, to);
         }
 
+        // If there are no world regions (e.g. after dispose(), which releases every world and clears the array),
+        // there is nothing valid to cast against. Bail out with an empty (no-hit) result rather than dereferencing
+        // an undefined region or using a stale worldRegion from ignoreBody that points at an already-released world.
+        if (this._worldRegions.length === 0) {
+            return;
+        }
+
         // Use the ignored body's world region if available, otherwise use default region
         const worldRegion = query?.ignoreBody?._pluginData?.worldRegion ?? this._worldRegions[0];
         const offset = worldRegion.floatingOrigin;
@@ -2591,6 +2690,9 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
         result.reset();
 
         const bodyToIgnore = query.ignoreBody ? [BigInt(query.ignoreBody._pluginData.hpBodyId[0])] : [BigInt(0)];
+        if (this._worldRegions.length === 0) {
+            return;
+        }
         // Use the ignored body's world region if available, otherwise use default region
         const worldRegion = query.ignoreBody?._pluginData?.worldRegion ?? this._worldRegions[0];
         const offset = worldRegion.floatingOrigin;
@@ -2618,6 +2720,9 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
         hitShapeResult.reset();
         const shapeId = query.shape._pluginData;
         const bodyToIgnore = query.ignoreBody ? [BigInt(query.ignoreBody._pluginData.hpBodyId[0])] : [BigInt(0)];
+        if (this._worldRegions.length === 0) {
+            return;
+        }
         // Use the ignored body's world region if available, otherwise use default region
         const worldRegion = query.ignoreBody?._pluginData?.worldRegion ?? this._worldRegions[0];
         const offset = worldRegion.floatingOrigin;
@@ -2649,6 +2754,9 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
 
         const shapeId = query.shape._pluginData;
         const bodyToIgnore = query.ignoreBody ? [BigInt(query.ignoreBody._pluginData.hpBodyId[0])] : [BigInt(0)];
+        if (this._worldRegions.length === 0) {
+            return;
+        }
         // Use the ignored body's world region if available, otherwise use default region
         const worldRegion = query.ignoreBody?._pluginData?.worldRegion ?? this._worldRegions[0];
         const offset = worldRegion.floatingOrigin;
@@ -2678,10 +2786,12 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
     /**
      * Return the collision observable for a particular physics body.
      * @param body the physics body
+     * @param instanceIndex - optionally, the index of the instance in the body
      * @returns the collision observable for the body
      */
-    public getCollisionObservable(body: PhysicsBody): Observable<IPhysicsCollisionEvent> {
-        const bodyId = body._pluginData.hpBodyId[0];
+    public getCollisionObservable(body: PhysicsBody, instanceIndex?: number): Observable<IPhysicsCollisionEvent> {
+        const pluginRef = this._getPluginReference(body, instanceIndex);
+        const bodyId = pluginRef.hpBodyId[0];
         let observable = this._bodyCollisionObservable.get(bodyId);
         if (!observable) {
             observable = new Observable<IPhysicsCollisionEvent>();
@@ -2693,10 +2803,12 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
     /**
      * Return the collision ended observable for a particular physics body.
      * @param body the physics body
-     * @returns
+     * @param instanceIndex - optionally, the index of the instance in the body
+     * @returns the collision ended observable for the body
      */
-    public getCollisionEndedObservable(body: PhysicsBody): Observable<IBasePhysicsCollisionEvent> {
-        const bodyId = body._pluginData.hpBodyId[0];
+    public getCollisionEndedObservable(body: PhysicsBody, instanceIndex?: number): Observable<IBasePhysicsCollisionEvent> {
+        const pluginRef = this._getPluginReference(body, instanceIndex);
+        const bodyId = pluginRef.hpBodyId[0];
         let observable = this._bodyCollisionEndedObservable.get(bodyId);
         if (!observable) {
             observable = new Observable<IBasePhysicsCollisionEvent>();
@@ -2799,14 +2911,17 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
 
             // Bodies may have been disposed between events. Check both still exist.
             if (bodyInfoA && bodyInfoB) {
+                // Read before any observer runs: observers receive the payload by reference and can change it
+                const type = this._nativeCollisionValueToCollisionType(event.type);
+                const isFinished = type === PhysicsEventType.COLLISION_FINISHED;
                 const collisionInfo: any = {
                     collider: bodyInfoA.body,
                     colliderIndex: bodyInfoA.index,
                     collidedAgainst: bodyInfoB.body,
                     collidedAgainstIndex: bodyInfoB.index,
-                    type: this._nativeCollisionValueToCollisionType(event.type),
+                    type: type,
                 };
-                if (collisionInfo.type === PhysicsEventType.COLLISION_FINISHED) {
+                if (isFinished) {
                     this.onCollisionEndedObservable.notifyObservers(collisionInfo);
                 } else {
                     event.contactOnB.position.subtractToRef(event.contactOnA.position, this._tmpVec3[0]);
@@ -2818,15 +2933,16 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                     this.onCollisionObservable.notifyObservers(collisionInfo);
                 }
 
-                if (this._bodyCollisionObservable.size && collisionInfo.type !== PhysicsEventType.COLLISION_FINISHED) {
+                if (this._bodyCollisionObservable.size && !isFinished) {
                     const observableA = this._bodyCollisionObservable.get(event.contactOnA.bodyId);
                     const observableB = this._bodyCollisionObservable.get(event.contactOnB.bodyId);
                     event.contactOnA.position.subtractToRef(event.contactOnB.position, this._tmpVec3[0]);
                     const distance = Vector3.Dot(this._tmpVec3[0], event.contactOnB.normal);
-                    if (observableA) {
+                    // An observer that already ran may have removed either body, and its id may belong to a new one by now
+                    if (observableA && this._bodies.get(event.contactOnA.bodyId) === bodyInfoA) {
                         observableA.notifyObservers(collisionInfo);
                     }
-                    if (observableB) {
+                    if (observableB && this._bodies.get(event.contactOnB.bodyId) === bodyInfoB) {
                         const collisionInfoB: any = {
                             collider: bodyInfoB.body,
                             colliderIndex: bodyInfoB.index,
@@ -2836,19 +2952,19 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                             distance: distance,
                             impulse: event.impulseApplied,
                             normal: event.contactOnB.normal,
-                            type: this._nativeCollisionValueToCollisionType(event.type),
+                            type: type,
                         };
                         observableB.notifyObservers(collisionInfoB);
                     }
-                } else if (this._bodyCollisionEndedObservable.size) {
+                } else if (this._bodyCollisionEndedObservable.size && isFinished) {
                     const observableA = this._bodyCollisionEndedObservable.get(event.contactOnA.bodyId);
                     const observableB = this._bodyCollisionEndedObservable.get(event.contactOnB.bodyId);
                     event.contactOnA.position.subtractToRef(event.contactOnB.position, this._tmpVec3[0]);
                     const distance = Vector3.Dot(this._tmpVec3[0], event.contactOnB.normal);
-                    if (observableA) {
+                    if (observableA && this._bodies.get(event.contactOnA.bodyId) === bodyInfoA) {
                         observableA.notifyObservers(collisionInfo);
                     }
-                    if (observableB) {
+                    if (observableB && this._bodies.get(event.contactOnB.bodyId) === bodyInfoB) {
                         const collisionInfoB: any = {
                             collider: bodyInfoB.body,
                             colliderIndex: bodyInfoB.index,
@@ -2858,7 +2974,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                             distance: distance,
                             impulse: event.impulseApplied,
                             normal: event.contactOnB.normal,
-                            type: this._nativeCollisionValueToCollisionType(event.type),
+                            type: type,
                         };
                         observableB.notifyObservers(collisionInfoB);
                     }
@@ -2896,6 +3012,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
             }
         }
         this._worldRegions.length = 0;
+        this._worldRegionsPendingRelease.clear();
         this.world = undefined;
     }
 

@@ -1,7 +1,7 @@
-import type { Nullable, AbstractEngine, EffectWrapperCreationOptions } from "core/index";
-import { EffectWrapper } from "../Materials/effectRenderer";
-import { Engine } from "../Engines/engine";
-import { Vector2 } from "../Maths/math.vector";
+import { type Nullable, type AbstractEngine, type EffectWrapperCreationOptions } from "core/index";
+import { EffectWrapper } from "../Materials/effectRenderer.pure";
+import { EngineStore } from "../Engines/engineStore";
+import { Vector2 } from "../Maths/math.vector.pure";
 
 /**
  * The ChromaticAberrationPostProcess separates the rgb channels in an image to produce chromatic distortion around the edges of the screen
@@ -36,7 +36,7 @@ export class ThinChromaticAberrationPostProcess extends EffectWrapper {
         super({
             ...options,
             name,
-            engine: engine || Engine.LastCreatedEngine!,
+            engine: engine || EngineStore.LastCreatedEngine!,
             useShaderStore: true,
             useAsPostProcess: true,
             fragmentShader: ThinChromaticAberrationPostProcess.FragmentUrl,

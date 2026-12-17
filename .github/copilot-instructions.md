@@ -1,81 +1,51 @@
 # Babylon.js Copilot Instructions
 
-## Labels
+Extensive documentation for Babylon.js can be found at <https://doc.babylonjs.com/>.
 
-When reviewing a PR, suggest zero or more labels based on these rules:
+## Product identity
 
-- Changes to documentation, instructions, build scripts, or anything that is not under packages/dev or packages/tools should use the "skip changelog" label.
-- Accessibility improvements should use the "accessibility" label.
-- Changes under packages/dev/inspector-v2/src/components/curveEditor should use the "ace" label.
-- Changes under packages/dev/core related to animation should use the "animations" label.
-- Changes under packages/dev/core related to audio should use the "audio" label.
-- Changes under packages/dev/core related to bones or skeletal animation should use the "bones" label.
-- Breaking changes to public APIs (except those prefixed with an underscore) should use the "breaking change" label.
-- Bug fixes should use the "bug" label.
-- Changes to build scripts or pipelines should use the "build" label.
-- Changes to general documentation files or doc comments only should use the "documentation" label.
-- Improvements to existing features should use the "enhancement" label.
-- Changes under packages/dev/core/FrameGraph should use the "frame graph" label.
-- Changes under packages/dev/core related to gaussian splats should use the "gaussian splats" label.
-- Changes under packages/tools/guiEditor should use the "gui editor" label.
-- Changes under packages/dev/inspector-v2 should use the "inspector" label.
-- Changes under packages/dev/loaders should use the "loaders" label.
-- Changes under packages/dev/materials should use the "materials" label.
-- Changes to nativeEngine.ts or under packages/dev/core/src/Engines/Native should use the "native" label.
-- New features should use the "new feature" label.
-- Changes under packages/tools/nodeGeometryEditor should use the "nge" label.
-- Changes under packages/tools/nodeEditor should use the "nme" label.
-- Changes under packages/tools/nodeRenderGraphEditor should use the "nrge" label.
-- Changes related to performance optimizations should use the "optimizations" label.
-- Changes related to particles should use the "particles" label.
-- Changes related to physics should use the "physics" label.
-- Changes under packages/tools/playground should use the "playground" label.
-- Changes under packages/tools/sandbox should use the "sandbox" label.
-- Changes under packages/tools/viewer or packages/tools/viewer-configurator should use the "viewer" label.
+Babylon.js is not a single product but a platform containing an API published via NPM and several supporting tools. The tools include deployed web-based apps such as the Playground, Sandbox, and editors: Node Material Editor (NME), GUI Editor, Node Geometry Editor (NGE), Node Render Graph Editor (NRGE), Smart Filters Editor (SFE), Node Particle Editor (NPE), and the Viewer.
 
-## Side-Effect Imports for Prototype Augmentations (CRITICAL)
+When creating HTML mocks, match the look and feel of the tool's existing UI. Don't guess at what the tool looks like — read the UI code and create a close approximation.
 
-This codebase uses TypeScript **module augmentation** to add methods to class prototypes (`Scene`, `Engine`, `ThinEngine`, `AbstractEngine`) in separate files. TypeScript will NOT flag a missing import — the `declare module` block makes methods type-check globally, but at runtime the prototype is `undefined` unless the augmenting file is imported, causing a crash.
+## Product and Architecture Reference
 
-**When writing or reviewing code in `packages/dev/core/src/`, always add a side-effect import for any call to a prototype-augmented method.** For example:
+For a complete inventory of all public `@babylonjs` npm packages and their corresponding implementation packages, see [product-inventory.md](product-inventory.md).
 
-```ts
-// Required when calling scene.getPhysicsEngine()
-import "../Physics/joinedPhysicsEngineComponent";
-```
+For detailed architecture documentation of each product, see the files in [architecture/](architecture/)
 
-No named imports are needed — the import just ensures the module executes and the prototype assignment runs. The import path should be relative to the consuming file.
+## Instruction Files
 
-See `.github/instructions/side-effect-imports.instructions.md` for the full table of augmented methods and their required imports.
+For a full index of all coding practice, review, and workflow instruction files, see [instructions/index.md](instructions/index.md).
 
-## Backward Compatibility
+## Feature documentation
 
-Public APIs must maintain compile-time and runtime backward compatibility. See `.github/instructions/backcompat.instructions.md`.
+Feature documentation lives in `/specs/`. Each feature has its own folder named `<feature-name>/` containing `goals.md`, `requirements.md`, and `architecture.md` as applicable. Within that folder, a `.temp/` directory holds files that don't need to be kept after development is complete (e.g., `mocks.html`, `mocks.context.md`, `implementation_plan/`).
 
-## Documentation Comments
+## Tree-Shaking Architecture
 
-All public APIs must have complete multi-line doc comments. See `.github/instructions/comments.instructions.md`.
+The `@babylonjs/core`, `@babylonjs/gui`, `@babylonjs/loaders`, and `@babylonjs/serializers` packages use a three-file split only for modules that need a side-effect-free implementation plus a backward-compatible side-effect wrapper:
 
-## New Scene Entities
+- **`foo.pure.ts`** — Pure implementation and idempotent registration function. Imports only from other pure-safe modules. No top-level side effects.
+- **`foo.ts`** — Thin wrapper that re-exports from `.pure.ts`, re-exports `.types.ts` when present, and calls the registration function.
+- **`foo.types.ts`** — `declare module` augmentations only when the module augments another class or namespace.
 
-New top-level scene constructs (meshes, cameras, textures, materials, etc.) must be exposed in the Inspector, serializer, and loader. See `.github/instructions/entities.instructions.md`.
+Do not create `.pure.ts` plus an empty wrapper for side-effect-free modules. If a module has no runtime side effects or registration work, keep it as a single plain `.ts` file. Generated shader files under `Shaders/`, `ShadersWGSL/`, and `ShadersInclude/` are generated side-effect modules; never create `.pure.ts` variants for them. The committed side-effects manifest is sharded per package under `scripts/treeshaking/side-effects-manifest/{core,gui,loaders,serializers}/`; generated shader `shader-store-write` diagnostics intentionally use stable `line: 0` entries so regenerated shader text does not cause manifest drift. The tree-shaking tooling is parameterized by `--package <name>` (default `core`); CI validates every package via `--all-packages` in `check:treeshaking` and `check:side-effects-sync`. When modifying an existing split module, edit the `.pure.ts` file for logic. Side effects (RegisterClass, prototype augmentations, static API reattachment, scene-loader/glTF-extension registration, generated shader imports, etc.) are owned by the registration function in `.pure.ts` and invoked by the wrapper. See [instructions/tree-shaking.instructions.md](instructions/tree-shaking.instructions.md) for the full guide.
 
-## glTF Extensions
+## Public APIs
 
-New glTF 2.0 loader extensions must be registered in the dynamic imports file. See `.github/instructions/gltf-extensions.instructions.md`.
+All public APIs exported from a package's root index file (except those prefixed with an underscore) are considered public APIs.
 
-## Performance
+## Quality commands
 
-Avoid allocations and Observable notifications in the render loop. See `.github/instructions/performance.instructions.md`.
+Run these commands to verify code quality. All must pass before committing.
 
-## Playground Examples
+- **Format**: `npm run format:check`
+- **Check (lint + tree-shaking invariants)**: `npm run lint:check`
+- **Typecheck/build**: `npm run build:source` (typed ESLint rules do not replace TypeScript compiler diagnostics)
+- **Advisory lint rules**: `npm run lint:advisory` (includes warnings omitted by the normal quiet lint commands)
+- **Unit tests**: `npm run test:unit`
 
-New public APIs should have corresponding playground examples with documentation links. See `.github/instructions/pg.instructions.md`.
+## Code review
 
-## Prohibited APIs
-
-`Function.bind` is prohibited; use arrow functions instead. See `.github/instructions/prohibited-apis.instructions.md`.
-
-## Tests
-
-New APIs should have Jest tests following the existing test structure and conventions, and visualization tests via Playwright when applicable. See `.github/instructions/tests.instructions.md`.
+When reviewing a PR or reviewing changes on the current branch, use the `code-review` skill. It performs a detailed review against all repo coding practices, flags issues by severity, and fixes them.

@@ -1,12 +1,12 @@
-import { Vector3 } from "../../Maths/math.vector";
+import { Vector3 } from "../../Maths/math.vector.pure";
 import { Clamp } from "../../Maths/math.scalar.functions";
 import { SphericalPolynomial, SphericalHarmonics } from "../../Maths/sphericalPolynomial";
-import type { BaseTexture } from "../../Materials/Textures/baseTexture";
-import type { Nullable } from "../../types";
+import { type BaseTexture } from "../../Materials/Textures/baseTexture";
+import { type Nullable } from "../../types";
 import { Constants } from "../../Engines/constants";
-import type { CubeMapInfo } from "./panoramaToCubemap";
+import { type CubeMapInfo } from "./panoramaToCubemap";
 import { ToLinearSpace } from "../../Maths/math.constants";
-import { Color3 } from "../../Maths/math.color";
+import { Color3 } from "../../Maths/math.color.pure";
 
 class FileFaceOrientation {
     public name: string;
@@ -27,6 +27,7 @@ class FileFaceOrientation {
  * from a cube map.
  */
 export class CubeMapToSphericalPolynomialTools {
+    private static _GammaByteToLinear: Nullable<Float64Array> = null;
     private static _FileFaces: FileFaceOrientation[] = [
         new FileFaceOrientation("right", new Vector3(1, 0, 0), new Vector3(0, 0, -1), new Vector3(0, -1, 0)), // +X east
         new FileFaceOrientation("left", new Vector3(-1, 0, 0), new Vector3(0, 0, 1), new Vector3(0, -1, 0)), // -X west
@@ -40,6 +41,19 @@ export class CubeMapToSphericalPolynomialTools {
     public static MAX_HDRI_VALUE = 4096;
     /** @internal */
     public static PRESERVE_CLAMPED_COLORS = false;
+
+    /**
+     * Clamp a value to the nearest power of two (rounding down).
+     * @param value The value to clamp
+     * @returns The nearest power of two less than or equal to value
+     */
+    private static _NearestPow2Floor(value: number): number {
+        // Ensure minimum of 1
+        if (value <= 1) {
+            return 1;
+        }
+        return 1 << Math.floor(Math.log2(value));
+    }
 
     /**
      * Converts a texture to the according Spherical Polynomial data.
@@ -57,44 +71,51 @@ export class CubeMapToSphericalPolynomialTools {
         texture.getScene()?.getEngine().flushFramebuffer();
 
         const size = texture.getSize().width;
-        const rightPromise = texture.readPixels(0, undefined, undefined, false);
-        const leftPromise = texture.readPixels(1, undefined, undefined, false);
+        const rawTargetSize = texture._sphericalPolynomialTargetSize;
+        const targetSize = rawTargetSize > 0 ? this._NearestPow2Floor(rawTargetSize) : 0;
+        const hardwareTexture = texture._texture?._hardwareTexture;
+        const hasMipmaps = !texture.noMipmap && texture._texture?.generateMipMaps === true;
+        const useMip = targetSize > 0 && targetSize < size && hasMipmaps;
+        const mipLevelCount = hardwareTexture?.mipLevelCount ?? Math.floor(Math.log2(size)) + 1;
+        const mipLevel = useMip ? Math.min(mipLevelCount - 1, Math.round(Math.log2(size / targetSize))) : 0;
+        const mipSize = useMip ? Math.max(1, Math.floor(size / Math.pow(2, mipLevel))) : size;
+
+        const rightPromise = texture.readPixels(0, mipLevel, undefined, false);
+        const leftPromise = texture.readPixels(1, mipLevel, undefined, false);
 
         let upPromise: Nullable<Promise<ArrayBufferView>>;
         let downPromise: Nullable<Promise<ArrayBufferView>>;
         if (texture.isRenderTarget) {
-            upPromise = texture.readPixels(3, undefined, undefined, false);
-            downPromise = texture.readPixels(2, undefined, undefined, false);
+            upPromise = texture.readPixels(3, mipLevel, undefined, false);
+            downPromise = texture.readPixels(2, mipLevel, undefined, false);
         } else {
-            upPromise = texture.readPixels(2, undefined, undefined, false);
-            downPromise = texture.readPixels(3, undefined, undefined, false);
+            upPromise = texture.readPixels(2, mipLevel, undefined, false);
+            downPromise = texture.readPixels(3, mipLevel, undefined, false);
         }
 
-        const frontPromise = texture.readPixels(4, undefined, undefined, false);
-        const backPromise = texture.readPixels(5, undefined, undefined, false);
+        const frontPromise = texture.readPixels(4, mipLevel, undefined, false);
+        const backPromise = texture.readPixels(5, mipLevel, undefined, false);
 
-        const gammaSpace = texture.gammaSpace;
+        const gammaSpace = texture.gammaSpace && !hardwareTexture?.readPixelsInLinearSpace;
         // Always read as RGBA.
         const format = Constants.TEXTUREFORMAT_RGBA;
 
-        return new Promise((resolve) => {
-            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-            Promise.all([leftPromise, rightPromise, upPromise, downPromise, frontPromise, backPromise]).then(([left, right, up, down, front, back]) => {
-                const cubeInfo: CubeMapInfo = {
-                    size,
-                    right,
-                    left,
-                    up,
-                    down,
-                    front,
-                    back,
-                    format,
-                    type: left instanceof Float32Array ? Constants.TEXTURETYPE_FLOAT : Constants.TEXTURETYPE_UNSIGNED_BYTE,
-                    gammaSpace,
-                };
+        // eslint-disable-next-line github/no-then
+        return Promise.all([leftPromise, rightPromise, upPromise, downPromise, frontPromise, backPromise]).then(([left, right, up, down, front, back]) => {
+            const cubeInfo: CubeMapInfo = {
+                size: mipSize,
+                right,
+                left,
+                up,
+                down,
+                front,
+                back,
+                format,
+                type: left instanceof Float32Array ? Constants.TEXTURETYPE_FLOAT : Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                gammaSpace,
+            };
 
-                resolve(this.ConvertCubeMapToSphericalPolynomial(cubeInfo));
-            });
+            return this.ConvertCubeMapToSphericalPolynomial(cubeInfo, targetSize);
         });
     }
 
@@ -110,13 +131,72 @@ export class CubeMapToSphericalPolynomialTools {
     }
 
     /**
+     * Box-filter downsample a single cubemap face.
+     * @param data Source face data
+     * @param cubeInfo Source face size, color space and pixel format
+     * @param dstSize Target face width/height
+     * @returns Linear floating-point pixel data
+     */
+    private static _DownsampleFace(data: ArrayBufferView, cubeInfo: CubeMapInfo, dstSize: number): Float32Array {
+        const { size: srcSize, gammaSpace } = cubeInfo;
+        const stride = cubeInfo.format === Constants.TEXTUREFORMAT_RGBA ? 4 : 3;
+        const src = data as Uint8Array | Float32Array;
+        const scale = cubeInfo.type === Constants.TEXTURETYPE_UNSIGNED_BYTE ? 1 / 255 : 1;
+        const byteToLinear =
+            gammaSpace && cubeInfo.type === Constants.TEXTURETYPE_UNSIGNED_BYTE
+                ? (this._GammaByteToLinear ??= Float64Array.from({ length: 256 }, (_, byte) => Math.pow(byte * (1 / 255), ToLinearSpace)))
+                : null;
+        const dst = new Float32Array(dstSize * dstSize * stride);
+        const blockSize = srcSize / dstSize;
+        const invArea = 1 / (blockSize * blockSize);
+
+        for (let dy = 0; dy < dstSize; dy++) {
+            const top = dy * blockSize;
+            const bottom = (dy + 1) * blockSize;
+            for (let dx = 0; dx < dstSize; dx++) {
+                const left = dx * blockSize;
+                const right = (dx + 1) * blockSize;
+                for (let c = 0; c < stride; c++) {
+                    const decodeGamma = gammaSpace && c < 3;
+                    let sum = 0;
+                    for (let sy = Math.floor(top); sy < bottom; sy++) {
+                        const height = Math.min(bottom, sy + 1) - Math.max(top, sy);
+                        for (let sx = Math.floor(left); sx < right; sx++) {
+                            const width = Math.min(right, sx + 1) - Math.max(left, sx);
+                            const sample = src[(sy * srcSize + sx) * stride + c];
+                            let value = sample * scale;
+                            if (decodeGamma) {
+                                value = byteToLinear ? byteToLinear[sample] : Math.pow(Clamp(value), ToLinearSpace);
+                            }
+                            sum += value * width * height;
+                        }
+                    }
+                    dst[(dy * dstSize + dx) * stride + c] = sum * invArea;
+                }
+            }
+        }
+        return dst;
+    }
+
+    /**
      * Converts a cubemap to the according Spherical Polynomial data.
      * This extracts the first 3 orders only as they are the only one used in the lighting.
      *
      * @param cubeInfo The Cube map to extract the information from.
+     * @param targetSize Optional target face size for downsampling before integration. 0 = no downsampling (default).
      * @returns The Spherical Polynomial data.
      */
-    public static ConvertCubeMapToSphericalPolynomial(cubeInfo: CubeMapInfo): SphericalPolynomial {
+    public static ConvertCubeMapToSphericalPolynomial(cubeInfo: CubeMapInfo, targetSize = 0): SphericalPolynomial {
+        // Clamp target to power of two and downsample faces if requested
+        const effectiveTarget = targetSize > 0 ? this._NearestPow2Floor(targetSize) : 0;
+        if (effectiveTarget > 0 && cubeInfo.size > effectiveTarget) {
+            const downsampled = { ...cubeInfo, size: effectiveTarget, type: Constants.TEXTURETYPE_FLOAT, gammaSpace: false };
+            for (const face of ["right", "left", "up", "down", "front", "back"] as const) {
+                downsampled[face] = this._DownsampleFace(cubeInfo[face]!, cubeInfo, effectiveTarget);
+            }
+            cubeInfo = downsampled;
+        }
+
         const sphericalHarmonics = new SphericalHarmonics();
         let totalSolidAngle = 0.0;
 

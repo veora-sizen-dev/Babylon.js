@@ -1,0 +1,75 @@
+{
+    "name": "@babylonjs/mcp-servers",
+    "version": "9.40.0",
+    "description": "Bundled Model Context Protocol servers for Babylon.js authoring workflows",
+    "type": "module",
+    "bin": {
+        "mcp-servers": "dist/babylonjs-mcp-servers.js",
+        "babylonjs-mcp-servers": "dist/babylonjs-mcp-servers.js",
+        "babylonjs-flow-graph-mcp-server": "dist/flow-graph-mcp-server.js",
+        "babylonjs-gui-mcp-server": "dist/gui-mcp-server.js",
+        "babylonjs-nge-mcp-server": "dist/nge-mcp-server.js",
+        "babylonjs-nme-mcp-server": "dist/nme-mcp-server.js",
+        "babylonjs-npe-mcp-server": "dist/npe-mcp-server.js",
+        "babylonjs-nrge-mcp-server": "dist/nrge-mcp-server.js",
+        "babylonjs-smart-filters-mcp-server": "dist/smart-filters-mcp-server.js"
+    },
+    "files": [
+        "dist/**/*.*",
+        "readme.md"
+    ],
+    "nx": {
+        "targets": {
+            "build": {
+                "executor": "nx:run-script",
+                "options": {
+                    "script": "build:package"
+                },
+                "inputs": [
+                    "default",
+                    "^default",
+                    "{workspaceRoot}/packages/tools/*-mcp-server/**/*",
+                    "{workspaceRoot}/packages/tools/mcp-server-core/**/*",
+                    "{workspaceRoot}/packages/tools/ngeMcpCommon/**/*",
+                    "{workspaceRoot}/packages/tools/snippetLoader/**/*"
+                ]
+            }
+        },
+        "implicitDependencies": [
+            "@tools/flow-graph-mcp-server",
+            "@tools/gui-mcp-server",
+            "@tools/nge-mcp-server",
+            "@tools/nme-mcp-server",
+            "@tools/npe-mcp-server",
+            "@tools/nrge-mcp-server",
+            "@tools/smart-filters-mcp-server"
+        ]
+    },
+    "scripts": {
+        "build": "nx run @babylonjs/mcp-servers:build --outputStyle=static",
+        "build:package": "npm run clean && npm run copy:servers",
+        "clean": "rimraf dist",
+        "copy:servers": "node scripts/copyMcpServers.mjs"
+    },
+    "engines": {
+        "node": "^20.19.0 || >=22.13.0 <23.0.0 || >=24.0.0 <25.0.0"
+    },
+    "keywords": [
+        "3D",
+        "javascript",
+        "html5",
+        "webgl",
+        "babylon.js",
+        "mcp",
+        "model-context-protocol"
+    ],
+    "license": "Apache-2.0",
+    "homepage": "https://www.babylonjs.com",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/BabylonJS/Babylon.js.git"
+    },
+    "bugs": {
+        "url": "https://github.com/BabylonJS/Babylon.js/issues"
+    }
+}

@@ -1,31 +1,30 @@
-import type { SmartArray } from "../Misc/smartArray";
+import { type SmartArray } from "../Misc/smartArray";
 import { Observable } from "../Misc/observable";
-import type { Nullable } from "../types";
-import type { Camera } from "../Cameras/camera";
-import type { Scene } from "../scene";
-import { Color4 } from "../Maths/math.color";
-import type { AbstractEngine } from "../Engines/abstractEngine";
+import { type Nullable } from "../types";
+import { type Camera } from "../Cameras/camera";
+import { type Scene } from "../scene";
+import { Color4 } from "../Maths/math.color.pure";
+import { type AbstractEngine } from "../Engines/abstractEngine";
 import { EngineStore } from "../Engines/engineStore";
-import { VertexBuffer } from "../Buffers/buffer";
-import type { SubMesh } from "../Meshes/subMesh";
-import type { AbstractMesh } from "../Meshes/abstractMesh";
-import type { Mesh } from "../Meshes/mesh";
-import type { EffectWrapperCreationOptions } from "core/Materials/effectRenderer";
-import { EffectWrapper } from "core/Materials/effectRenderer";
-import type { BaseTexture } from "../Materials/Textures/baseTexture";
-import type { Effect } from "../Materials/effect";
+import { VertexBuffer } from "../Buffers/buffer.pure";
+import { type SubMesh } from "../Meshes/subMesh";
+import { type AbstractMesh } from "../Meshes/abstractMesh";
+import { type Mesh } from "../Meshes/mesh";
+import { type EffectWrapperCreationOptions, EffectWrapper } from "core/Materials/effectRenderer.pure";
+import { type BaseTexture } from "../Materials/Textures/baseTexture";
+import { type Effect } from "../Materials/effect";
 import { Material } from "../Materials/material";
 import { Constants } from "../Engines/constants";
 
-import type { DataBuffer } from "../Buffers/dataBuffer";
+import { type DataBuffer } from "../Buffers/dataBuffer";
 import { EffectFallbacks } from "../Materials/effectFallbacks";
 import { DrawWrapper } from "../Materials/drawWrapper";
 import { AddClipPlaneUniforms, BindClipPlane, PrepareStringDefinesForClipPlanes } from "../Materials/clipPlaneMaterialHelper";
 import { BindBonesParameters, BindMorphTargetParameters, PrepareDefinesAndAttributesForMorphTargets, PushAttributesForInstances } from "../Materials/materialHelper.functions";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { ObjectRenderer } from "core/Rendering/objectRenderer";
-import type { Vector2 } from "../Maths/math.vector";
-import { Engine } from "core/Engines/engine";
+import { _IsSideEffectImplemented } from "../Misc/devTools";
+import { type Vector2 } from "../Maths/math.vector";
 
 /**
  * Special Glow Blur post process only blurring the alpha channel
@@ -53,7 +52,7 @@ export class ThinGlowBlurPostProcess extends EffectWrapper {
         super({
             ...options,
             name,
-            engine: engine || Engine.LastCreatedEngine!,
+            engine: engine || EngineStore.LastCreatedEngine!,
             useShaderStore: true,
             useAsPostProcess: true,
             fragmentShader: ThinGlowBlurPostProcess.FragmentUrl,
@@ -133,6 +132,8 @@ export class ThinEffectLayer {
     private _vertexBuffers: { [key: string]: Nullable<VertexBuffer> } = {};
     private _indexBuffer: Nullable<DataBuffer>;
     private _mergeDrawWrapper: DrawWrapper[];
+    private _mergeDrawWrapperSingle: DrawWrapper[];
+    private _mergeDrawWrapperMultiview: DrawWrapper[];
     protected _dontCheckIfReady = false;
 
     protected _scene: Scene;
@@ -324,7 +325,9 @@ export class ThinEffectLayer {
 
         this._engine = this._scene.getEngine();
 
-        this._mergeDrawWrapper = [];
+        this._mergeDrawWrapperSingle = [];
+        this._mergeDrawWrapperMultiview = [];
+        this._mergeDrawWrapper = this._mergeDrawWrapperSingle;
 
         // Generate Buffers
         this._generateIndexBuffer();
@@ -434,7 +437,7 @@ export class ThinEffectLayer {
         this._objectRenderer.renderList = null;
 
         // Prevent package size in es6 (getBoundingBoxRenderer might not be present)
-        const hasBoundingBoxRenderer = !!this._scene.getBoundingBoxRenderer;
+        const hasBoundingBoxRenderer = _IsSideEffectImplemented(this._scene.getBoundingBoxRenderer);
 
         let boundingBoxRendererEnabled = false;
         if (hasBoundingBoxRenderer) {
@@ -541,7 +544,14 @@ export class ThinEffectLayer {
         }
 
         if (this._useMeshMaterial(subMesh.getRenderingMesh())) {
-            return material.isReadyForSubMesh(subMesh.getMesh(), subMesh, useInstances);
+            // Enable glow mode during readiness check so the material compiles the
+            // correct shader variant (e.g. the USEADDITIONALCOLOR define / useAdditionalColor
+            // uniform path for NodeMaterial).
+            // This mirrors what _renderSubMesh does when actually rendering.
+            material._glowModeEnabled = true;
+            const isReady = material.isReadyForSubMesh(subMesh.getMesh(), subMesh, useInstances);
+            material._glowModeEnabled = false;
+            return isReady;
         }
 
         const defines: string[] = [];
@@ -699,7 +709,7 @@ export class ThinEffectLayer {
                 "glowColor",
                 "morphTargetInfluences",
                 "morphTargetCount",
-                "boneTextureWidth",
+                "boneTextureInfo",
                 "diffuseMatrix",
                 "emissiveMatrix",
                 "opacityMatrix",
@@ -715,7 +725,7 @@ export class ThinEffectLayer {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "glowMapGeneration",
                     attribs,
@@ -758,6 +768,31 @@ export class ThinEffectLayer {
         this._additionalImportShadersAsync?.();
     }
 
+    protected _supportsMultiviewCompose(): boolean {
+        return false;
+    }
+
+    protected _areMultiviewTexturesReady(): boolean {
+        return false;
+    }
+
+    /** @internal */
+    public _createMultiviewMergeEffect(): Nullable<Effect> {
+        return null;
+    }
+
+    private _isCurrentTargetMultiview(): boolean {
+        const currentRT = this._engine._currentRenderTarget;
+        if (currentRT) {
+            return !!(currentRT.texture?.isMultiview || (currentRT as { _colorTextureArray?: unknown })._colorTextureArray);
+        }
+        return !!(this._scene.activeCamera?.outputRenderTarget && this._scene.activeCamera.outputRenderTarget.getViewCount() > 1);
+    }
+
+    private _isMultiviewCompose(): boolean {
+        return this._supportsMultiviewCompose() && this._isCurrentTargetMultiview();
+    }
+
     /** @internal */
     public _internalIsLayerReady(): boolean {
         let isReady = true;
@@ -767,17 +802,35 @@ export class ThinEffectLayer {
         }
 
         const numDraws = this._numInternalDraws();
+        const useMultiview = this._isMultiviewCompose();
+        this._mergeDrawWrapper = useMultiview ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
             let currentEffect = this._mergeDrawWrapper[i];
             if (!currentEffect) {
+                const effect = useMultiview ? this._createMultiviewMergeEffect() : this._createMergeEffect();
+                if (!effect) {
+                    return false;
+                }
                 currentEffect = this._mergeDrawWrapper[i] = new DrawWrapper(this._engine);
-                currentEffect.setEffect(this._createMergeEffect());
+                currentEffect.setEffect(effect);
             }
             isReady = currentEffect.effect!.isReady() && isReady;
         }
 
         return isReady;
+    }
+
+    protected _disposeMergeEffects(): void {
+        for (const drawWrapper of this._mergeDrawWrapperSingle) {
+            drawWrapper.dispose();
+        }
+        this._mergeDrawWrapperSingle = [];
+        for (const drawWrapper of this._mergeDrawWrapperMultiview) {
+            drawWrapper.dispose();
+        }
+        this._mergeDrawWrapperMultiview = [];
+        this._mergeDrawWrapper = this._mergeDrawWrapperSingle;
     }
 
     /**
@@ -793,6 +846,10 @@ export class ThinEffectLayer {
      * @returns true if the rendering was successful
      */
     public compose(): boolean {
+        const targetMultiview = this._isCurrentTargetMultiview();
+        if (targetMultiview && (!this._supportsMultiviewCompose() || !this._areMultiviewTexturesReady())) {
+            return false;
+        }
         if (!this._dontCheckIfReady && !this.isLayerReady()) {
             return false;
         }
@@ -803,9 +860,13 @@ export class ThinEffectLayer {
         this.onBeforeComposeObservable.notifyObservers(this);
 
         const previousAlphaMode = engine.getAlphaMode();
+        this._mergeDrawWrapper = this._isMultiviewCompose() ? this._mergeDrawWrapperMultiview : this._mergeDrawWrapperSingle;
 
         for (let i = 0; i < numDraws; ++i) {
             const currentEffect = this._mergeDrawWrapper[i];
+            if (!currentEffect || !currentEffect.effect) {
+                continue;
+            }
 
             // Render
             engine.enableEffect(currentEffect);
@@ -893,8 +954,7 @@ export class ThinEffectLayer {
             return;
         }
 
-        // Do not block in blend mode.
-        if (!this._canRenderMesh(renderingMesh, material)) {
+        if (!this._canRenderMesh(renderingMesh, material) || !this._shouldRenderMesh(renderingMesh)) {
             return;
         }
 
@@ -910,11 +970,6 @@ export class ThinEffectLayer {
         // Managing instances
         const batch = renderingMesh._getInstancesRenderList(subMesh._id, !!replacementMesh);
         if (batch.mustReturn) {
-            return;
-        }
-
-        // Early Exit per mesh
-        if (!this._shouldRenderMesh(renderingMesh)) {
             return;
         }
 
@@ -1092,10 +1147,12 @@ export class ThinEffectLayer {
             this._indexBuffer = null;
         }
 
-        for (const drawWrapper of this._mergeDrawWrapper) {
-            drawWrapper.dispose();
+        this._disposeMergeEffects();
+
+        for (const postProcess of this._postProcesses) {
+            postProcess.dispose();
         }
-        this._mergeDrawWrapper = [];
+        this._postProcesses = [];
 
         this._objectRenderer.dispose();
 

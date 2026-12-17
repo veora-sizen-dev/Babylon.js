@@ -2,6 +2,7 @@
 #include<samplerFragmentDeclaration>(_DEFINENAME_,BASE_WEIGHT,_VARYINGNAME_,BaseWeight,_SAMPLERNAME_,baseWeight)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness,_SAMPLERNAME_,baseDiffuseRoughness)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient,_SAMPLERNAME_,ambient)
+#include<samplerFragmentDeclaration>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal,_SAMPLERNAME_,bentNormal)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity,_SAMPLERNAME_,opacity)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive,_SAMPLERNAME_,emissive)
 #include<samplerFragmentDeclaration>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap,_SAMPLERNAME_,lightmap)
@@ -38,48 +39,7 @@
     #include<samplerFragmentDeclaration>(_DEFINENAME_,ANISOTROPIC_TEXTURE,_VARYINGNAME_,Anisotropy,_SAMPLERNAME_,anisotropy)
 #endif
 
-// Reflection
-#ifdef REFLECTION
-    #ifdef REFLECTIONMAP_3D
-        #define sampleReflection(s, c) textureCube(s, c)
-
-        uniform samplerCube reflectionSampler;
-
-        #ifdef LODBASEDMICROSFURACE
-            #define sampleReflectionLod(s, c, l) textureCubeLodEXT(s, c, l)
-        #else
-            uniform samplerCube reflectionSamplerLow;
-            uniform samplerCube reflectionSamplerHigh;
-        #endif
-
-        #ifdef USEIRRADIANCEMAP
-            uniform samplerCube irradianceSampler;
-        #endif
-    #else
-        #define sampleReflection(s, c) texture2D(s, c)
-
-        uniform sampler2D reflectionSampler;
-
-        #ifdef LODBASEDMICROSFURACE
-            #define sampleReflectionLod(s, c, l) texture2DLodEXT(s, c, l)
-        #else
-            uniform sampler2D reflectionSamplerLow;
-            uniform sampler2D reflectionSamplerHigh;
-        #endif
-
-        #ifdef USEIRRADIANCEMAP
-            uniform sampler2D irradianceSampler;
-        #endif
-    #endif
-
-    #ifdef REFLECTIONMAP_SKYBOX
-        varying vec3 vPositionUVW;
-    #else
-        #if defined(REFLECTIONMAP_EQUIRECTANGULAR_FIXED) || defined(REFLECTIONMAP_MIRROREDEQUIRECTANGULAR_FIXED)
-            varying vec3 vDirectionW;
-        #endif
-    #endif
-#endif
+#include<pbrFragmentReflectionDeclaration>
 
 #ifdef ENVIRONMENTBRDF
     uniform sampler2D environmentBrdfSampler;
@@ -99,6 +59,19 @@
                 uniform samplerCube refractionSamplerLow;
                 uniform samplerCube refractionSamplerHigh;
             #endif
+        #elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+            // the view of each eye in a layer, rendered with the eye's view-projection
+            // a half float or 8-bit background is exact in mediump, cheaper on mobile GPUs; a full float one keeps its range in highp
+            #ifdef SS_REFRACTIONMAP_EYE_LAYERS_HIGHP
+                #define refractionSampler2D highp sampler2DArray
+            #else
+                #define refractionSampler2D mediump sampler2DArray
+            #endif
+            #define sampleRefraction(s, c) texture(s, vec3(c, vEyeLayer))
+            #define sampleRefractionLod(s, c, l) textureLod(s, vec3(c, vEyeLayer), l)
+            #define refractionProjectionCoords(p, view, refractionMatrix) eyeLayerProjectionCoords(p)
+
+            uniform refractionSampler2D refractionSampler;
         #else
             #define sampleRefraction(s, c) texture2D(s, c)
 

@@ -2,9 +2,13 @@
     #if NUM_SAMPLES > 0
 
     #if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
+        // Some drivers (e.g. certain Android/Adreno implementations) default fragment-shader int/uint
+        // precision to mediump, which silently corrupts the 32-bit bit manipulation below.
+        precision highp int;
+
         // https://learnopengl.com/PBR/IBL/Specular-IBL
         // Hammersley
-        float radicalInverse_VdC(uint bits) 
+        float radicalInverse_VdC(uint bits)
         {
             bits = (bits << 16u) | (bits >> 16u);
             bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
@@ -229,6 +233,11 @@
                     vec2 T;
                     T.x = texture2D(icdfSampler, vec2(Xi.x, 0.)).x;
                     T.y = texture2D(icdfSampler, vec2(T.x, Xi.y)).y;
+                    #if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
+                    // Evaluate radiance at the icdf bin center, where the luminance and pdf were computed.
+                    vec2 icdfSize = vec2(textureSize(icdfSampler, 0));
+                    T = (min(floor(T * icdfSize), icdfSize - 1.0) + 0.5) / icdfSize;
+                    #endif
                     vec3 Ls = uv_to_normal(vec2(1.0 - fract(T.x + 0.25), T.y));
                     float NoL = dot(n, Ls);
                     float NoV = dot(n, inputV);
@@ -301,7 +310,7 @@
         vec3 radiance(float alphaG, samplerCube inputTexture, vec3 inputN, vec2 filteringInfo)
         {
             vec3 n = normalize(inputN);
-            vec3 c = textureCube(inputTexture, n).rgb; // Don't put it in the "if (alphaG == 0.)" branch for uniformity (analysis) reasons!
+            vec3 c = textureCubeLodEXT(inputTexture, n, 0.).rgb; // Don't put it in the "if (alphaG == 0.)" branch for uniformity (analysis) reasons!
 
             if (alphaG == 0.) {
                 #if GAMMA_INPUT
@@ -397,7 +406,7 @@
             // Compute effective dimension scaled by anisotropy for proper solid angle
             float effectiveDim = dim0 * sqrt(clampedAlphaT * clampedAlphaB);
             float omegaP = (4. * PI) / (6. * effectiveDim * effectiveDim);
-            const float noiseScale = clamp(log2(float(NUM_SAMPLES)) / 12.0f, 0.0f, 1.0f);
+            const float noiseScale = clamp(log2(float(NUM_SAMPLES)) / 12.0, 0.0, 1.0);
             float weight = 0.;
             
             #if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
@@ -409,7 +418,7 @@
                 vec2 Xi = hammersley(i, NUM_SAMPLES);
                 
                 // Add noise to sample coordinates to break up sampling artifacts
-                Xi = fract(Xi + noiseInput * mix(0.5f, 0.015f, noiseScale)); // Wrap around to stay in [0,1] range
+                Xi = fract(Xi + noiseInput * mix(0.5, 0.015, noiseScale)); // Wrap around to stay in [0,1] range
 
                 // Generate anisotropic half vector using importance sampling
                 vec3 H_tangent = hemisphereImportanceSampleDggxAnisotropic(Xi, clampedAlphaT, clampedAlphaB);

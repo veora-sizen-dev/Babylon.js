@@ -1,13 +1,13 @@
 import * as React from "react";
-import type { GlobalState } from "../globalState";
+import { type GlobalState } from "../globalState";
 import { FooterButton } from "./footerButton";
 import { DropUpButton } from "./dropUpButton";
 import { EnvironmentTools } from "../tools/environmentTools";
 import { FooterFileButton } from "./footerFileButton";
 import { AnimationBar } from "./animationBar";
-import type { Nullable } from "core/types";
-import type { KHR_materials_variants } from "loaders/glTF/2.0/Extensions/KHR_materials_variants";
-import type { Mesh } from "core/Meshes/mesh";
+import { type Nullable } from "core/types";
+import { type KHR_materials_variants } from "loaders/glTF/2.0/Extensions/KHR_materials_variants";
+import { type Mesh } from "core/Meshes/mesh";
 
 import "../scss/footer.scss";
 import babylonIdentity from "../img/babylon-identity.svg";
@@ -139,7 +139,7 @@ export class Footer extends React.Component<IFooterProps, IFooterState> {
                             this.props.globalState.currentScene?.getEngine().clearInternalTexturesCache();
                             this.props.globalState.filesInput.loadFiles(evt);
                         }}
-                        label="Open your scene from your hard drive (.babylon, .gltf, .glb, .obj)"
+                        label="Open your scene from your hard drive (.babylon, .babylonproj, .gltf, .glb, .fbx, .obj, .usd, .usda, .usdc, .usdz)"
                     />
                     <DropUpButton
                         globalState={this.props.globalState}

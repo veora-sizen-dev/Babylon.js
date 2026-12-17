@@ -1,12 +1,12 @@
-import type {
-    NodeRenderGraphConnectionPoint,
-    Scene,
-    NodeRenderGraphBuildState,
-    FrameGraph,
-    IShadowLight,
-    FrameGraphObjectList,
-    FrameGraphShadowGeneratorTask,
-    Camera,
+import {
+    type NodeRenderGraphConnectionPoint,
+    type Scene,
+    type NodeRenderGraphBuildState,
+    type FrameGraph,
+    type IShadowLight,
+    type FrameGraphObjectList,
+    type FrameGraphShadowGeneratorTask,
+    type Camera,
 } from "core/index";
 import { NodeRenderGraphBlock } from "../../nodeRenderGraphBlock";
 import { NodeRenderGraphBlockConnectionPointTypes } from "../../Types/nodeRenderGraphTypes";
@@ -173,7 +173,10 @@ export class NodeRenderGraphBaseShadowGeneratorBlock extends NodeRenderGraphBloc
         this._frameGraphTask.enableSoftTransparentShadow = value;
     }
 
-    /** If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one */
+    /**
+     * If this is true, use the opacity texture for transparent shadows instead of the diffuse one.
+     * See {@link ShadowGenerator.useOpacityTextureForTransparentShadow} for the texture and channel each material uses.
+     */
     @editableInPropertyPage("Use opacity texture for transparent shadows", PropertyTypeForEdition.Boolean, "PROPERTIES")
     public get useOpacityTextureForTransparentShadow() {
         return this._frameGraphTask.useOpacityTextureForTransparentShadow;

@@ -51,8 +51,13 @@ export function getBabylonServerTestsList() {
         },
         {
             name: "performance",
-            testMatch: "**/performance.test.ts",
+            testMatch: ["**/test/performance/**/*.test.ts", "**/test/playwright/performance.test.ts"],
             use: getUseDefinition("Performance"),
+        },
+        {
+            name: "integration",
+            testMatch: "**/test/integration/**/*.test.ts",
+            use: getUseDefinition("Integration"),
         },
         {
             name: "playground",
@@ -70,9 +75,20 @@ export function getBabylonServerTestsList() {
             use: getUseDefinition("Graph Tools"),
         },
         {
+            name: "flowGraphEditor",
+            testMatch: "**/flowGraphEditor.test.ts",
+            use: getUseDefinition("Flow Graph Editor"),
+        },
+        {
             name: "viewer",
             testMatch: "packages/tools/viewer/test/viewer.test.ts",
             use: getUseDefinition("Viewer"),
+        },
+        {
+            name: "viewer-lite",
+            testMatch: "packages/tools/viewer/test/viewer.lite.test.ts",
+            // Babylon Lite is WebGPU-only, so this project needs real Chrome with WebGPU (like the "webgpu" project).
+            use: getUseDefinition("Viewer", "Chrome", false, true),
         },
         {
             name: "webxr",
@@ -97,16 +113,6 @@ export function getBabylonServerTestsList() {
             name: "webgpu-largeWorld",
             testMatch: "**/_no-match_",
             use: getUseDefinition("WebGPU", "Chrome", false, true),
-        },
-    ];
-}
-
-export function getDevHostTestsList() {
-    return [
-        {
-            name: "lottie",
-            testMatch: "**/*lottie.test.ts",
-            use: getUseDefinition("Lottie"),
         },
     ];
 }

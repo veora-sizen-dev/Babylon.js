@@ -53,7 +53,7 @@ aggShadow = aggShadow / numLights;
         finalIrradiance *= surfaceAlbedo.rgb;
     #endif
 
-    #if defined(SS_REFRACTION)
+    #if defined(SS_REFRACTION) && !defined(LEGACY_SPECULAR_ENERGY_CONSERVATION) // if LEGACY_SPECULAR_ENERGY_CONSERVATION is defined, sufaceAlbedo has already been multiplied by refractionOpacity (and finalIrradiance is already or will be multiplied by surfaceAlbedo)
         finalIrradiance *= subSurfaceOut.refractionOpacity;
     #endif
 
@@ -90,6 +90,16 @@ aggShadow = aggShadow / numLights;
 #ifdef REFLECTION
     var finalRadiance: vec3f = reflectionOut.environmentRadiance.rgb;
     finalRadiance *= colorSpecularEnvironmentReflectance;;
+
+    #ifdef BENTNORMAL
+        let bentAO: f32 = saturate(getLuminance(aoOut.ambientOcclusionColor));
+        #ifdef ANISOTROPIC
+            let reflectedDirection: vec3f = reflect(-viewDirectionW, anisotropicOut.anisotropicNormal);
+        #else
+            let reflectedDirection: vec3f = reflect(-viewDirectionW, normalW);
+        #endif
+        finalRadiance *= mix(1.0, environmentBentNormalOcclusion(bentNormalW, reflectedDirection, normalW, NdotVUnclamped, bentAO, alphaG), bentNormalStrength);
+    #endif
 
     var finalRadianceScaled: vec3f = finalRadiance * uniforms.vLightingIntensity.z;
 

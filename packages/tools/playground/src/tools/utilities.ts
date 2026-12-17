@@ -1,4 +1,5 @@
-import type { GlobalState } from "../globalState";
+import { type GlobalState } from "../globalState";
+import { Logger } from "@dev/core";
 
 // One-shot session flag for user-initiated engine reloads.
 const ManualEngineSwitchReloadStorageKey = "playground-manual-engine-switch-reload";
@@ -18,7 +19,7 @@ export class Utilities {
         const script = document.createElement("script");
         script.setAttribute("type", "text/javascript");
 
-        script.innerHTML = `try {${code};}
+        script.textContent = `try {${code};}
         catch(e) {
             handleException(e);
         }`;
@@ -26,15 +27,8 @@ export class Utilities {
         head.appendChild(script);
     }
 
-    public static ParseQuery() {
-        const queryString = location.search;
-        const query: any = {};
-        const pairs = (queryString[0] === "?" ? queryString.substring(1) : queryString).split("&");
-        for (let i = 0; i < pairs.length; i++) {
-            const pair = pairs[i].split("=");
-            query[decodeURIComponent(pair[0])] = decodeURIComponent(pair[1] || "");
-        }
-        return query;
+    public static ParseQuery(): Record<string, string> {
+        return Object.fromEntries(new URLSearchParams(location.search));
     }
 
     public static ReadStringFromStore(key: string, defaultValue: string, useSession = false): string {
@@ -57,7 +51,11 @@ export class Utilities {
 
     public static StoreStringToStore(key: string, value: string, useSession = false): void {
         const storage = useSession ? sessionStorage : localStorage;
-        storage.setItem(key, value);
+        try {
+            storage.setItem(key, value);
+        } catch (e) {
+            Logger.Warn(`Could not store ${key} in ${useSession ? "sessionStorage" : "localStorage"}. Error: ${(e as Error)?.message}`);
+        }
     }
 
     public static StoreBoolToStore(key: string, value: boolean): void {

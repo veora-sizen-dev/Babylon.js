@@ -1,19 +1,18 @@
 import { Observable } from "../../Misc/observable";
-import type { Nullable } from "../../types";
-import type { AbstractNamedAudioNode } from "../abstractAudio/abstractAudioNode";
-import type { AbstractSound } from "../abstractAudio/abstractSound";
-import type { AbstractSoundSource, ISoundSourceOptions } from "../abstractAudio/abstractSoundSource";
-import type { AudioBus, IAudioBusOptions } from "../abstractAudio/audioBus";
-import type { AudioEngineV2State, IAudioEngineV2Options } from "../abstractAudio/audioEngineV2";
-import { AudioEngineV2 } from "../abstractAudio/audioEngineV2";
-import type { IMainAudioBusOptions, MainAudioBus } from "../abstractAudio/mainAudioBus";
-import type { IStaticSoundOptions, StaticSound } from "../abstractAudio/staticSound";
-import type { IStaticSoundBufferOptions, StaticSoundBuffer } from "../abstractAudio/staticSoundBuffer";
-import type { IStreamingSoundOptions, StreamingSound } from "../abstractAudio/streamingSound";
-import type { AbstractSpatialAudioListener } from "../abstractAudio/subProperties/abstractSpatialAudioListener";
-import { _HasSpatialAudioListenerOptions } from "../abstractAudio/subProperties/abstractSpatialAudioListener";
-import type { _SpatialAudioListener } from "../abstractAudio/subProperties/spatialAudioListener";
-import type { IAudioParameterRampOptions } from "../audioParameter";
+import { type Nullable } from "../../types";
+import { type AbstractNamedAudioNode } from "../abstractAudio/abstractAudioNode";
+import { type AbstractSound } from "../abstractAudio/abstractSound";
+import { SoundState } from "../soundState";
+import { type AbstractSoundSource, type ISoundSourceOptions } from "../abstractAudio/abstractSoundSource";
+import { type AudioBus, type IAudioBusOptions } from "../abstractAudio/audioBus";
+import { type AudioEngineV2State, type IAudioEngineV2Options, AudioEngineV2, OnAudioEngineV2CreatedObservable } from "../abstractAudio/audioEngineV2";
+import { type IMainAudioBusOptions, type MainAudioBus } from "../abstractAudio/mainAudioBus";
+import { type IStaticSoundOptions, type StaticSound } from "../abstractAudio/staticSound";
+import { type IStaticSoundBufferOptions, type StaticSoundBuffer } from "../abstractAudio/staticSoundBuffer";
+import { type IStreamingSoundOptions, type StreamingSound } from "../abstractAudio/streamingSound";
+import { type AbstractSpatialAudioListener, _HasSpatialAudioListenerOptions } from "../abstractAudio/subProperties/abstractSpatialAudioListener";
+import { type _SpatialAudioListener } from "../abstractAudio/subProperties/spatialAudioListener";
+import { type IAudioParameterRampOptions } from "../audioParameter";
 import { _CreateSpatialAudioListener } from "./subProperties/spatialWebAudioListener";
 import { _WebAudioMainOut } from "./webAudioMainOut";
 import { _WebAudioUnmuteUI } from "./webAudioUnmuteUI";
@@ -34,6 +33,12 @@ export interface IWebAudioEngineOptions extends IAudioEngineV2Options {
      * Set to `true` to disable the default UI. Defaults to `false`.
      */
     disableDefaultUI?: boolean;
+    /**
+     * Set to `true` to disable the silent HTML audio element used to allow WebAudio playback when the iOS ringer switch is off.
+     * This can avoid rendering performance degradation on affected iOS and iPadOS devices, but WebAudio may be muted when the ringer switch is off.
+     * Defaults to `false`.
+     */
+    disableIOSRingerSwitchWorkaround?: boolean;
     /**
      * Set to `true` to automatically resume the audio context when the user interacts with the page. Defaults to `true`.
      */
@@ -56,6 +61,7 @@ export interface IWebAudioEngineOptions extends IAudioEngineV2Options {
 export async function CreateAudioEngineAsync(options: Partial<IWebAudioEngineOptions> = {}): Promise<AudioEngineV2> {
     const engine = new _WebAudioEngine(options);
     await engine._initAsync(options);
+    OnAudioEngineV2CreatedObservable.notifyObservers(engine);
     return engine;
 }
 
@@ -75,6 +81,7 @@ const FormatMimeTypes: { [key: string]: string } = {
 export class _WebAudioEngine extends AudioEngineV2 {
     private _audioContextStarted = false;
     private _destinationNode: Nullable<AudioNode> = null;
+    private readonly _disableIOSRingerSwitchWorkaround: boolean;
     private _invalidFormats = new Set<string>();
     private _isUpdating = false;
     private _listener: Nullable<_SpatialAudioListener> = null;
@@ -122,6 +129,7 @@ export class _WebAudioEngine extends AudioEngineV2 {
             this._listenerMinUpdateTime = options.listenerMinUpdateTime;
         }
 
+        this._disableIOSRingerSwitchWorkaround = options.disableIOSRingerSwitchWorkaround ?? false;
         this._volume = options.volume ?? 1;
 
         if (options.audioContext) {
@@ -256,6 +264,8 @@ export class _WebAudioEngine extends AudioEngineV2 {
 
         return await this.createSoundSourceAsync(name, new MediaStreamAudioSourceNode(this._audioContext, { mediaStream }), {
             outBusAutoDefault: false,
+            mediaStreamSinkEnabled: false,
+            stopMediaStreamTracksOnDispose: true,
             ...options,
         });
     }
@@ -428,6 +438,27 @@ export class _WebAudioEngine extends AudioEngineV2 {
     }
 
     /** @internal */
+    public override _onSoundPlaybackStateChanged(): void {
+        if (!this._silentHtmlAudio) {
+            return;
+        }
+
+        const hasActiveSounds = this.sounds.some((s) => s.state === SoundState.Started || s.state === SoundState.Starting || s.state === SoundState.Stopping);
+
+        if (hasActiveSounds && this._silentHtmlAudio.paused) {
+            // Resume silent audio for iOS ringer switch workaround while sounds are playing.
+            // Errors are safe to ignore — the silent audio element is a workaround, not a
+            // user-facing sound, so a rejected play (e.g. missing user gesture) is harmless.
+            // eslint-disable-next-line github/no-then
+            void this._silentHtmlAudio.play().catch(() => {});
+        } else if (!hasActiveSounds && !this._silentHtmlAudio.paused) {
+            // Pause silent audio when no sounds are playing to avoid keeping an iOS media
+            // playback session active, which can reduce rendering performance on affected devices.
+            this._silentHtmlAudio.pause();
+        }
+    }
+
+    /** @internal */
     public _addUpdateObserver(callback: () => void): void {
         if (!this._updateObservable) {
             this._updateObservable = new Observable<void>();
@@ -479,7 +510,10 @@ export class _WebAudioEngine extends AudioEngineV2 {
 
         // On iOS the ringer switch must be turned on for WebAudio to play.
         // This gets WebAudio to play with the ringer switch turned off by playing an HTMLAudioElement.
-        if (!this._silentHtmlAudio) {
+        // The element is activated during a user gesture so it can be played/paused programmatically
+        // later. It is immediately paused so the iOS media playback session stays inactive until
+        // a Babylon sound starts.
+        if (!this._disableIOSRingerSwitchWorkaround && !this._silentHtmlAudio) {
             this._silentHtmlAudio = document.createElement("audio");
 
             const audio = this._silentHtmlAudio;
@@ -490,8 +524,16 @@ export class _WebAudioEngine extends AudioEngineV2 {
             // Wave data for 0.0001 seconds of silence.
             audio.src = "data:audio/wav;base64,UklGRjAAAABXQVZFZm10IBAAAAABAAEAgLsAAAB3AQACABAAZGF0YQwAAAAAAAEA/v8CAP//AQA=";
 
-            // eslint-disable-next-line @typescript-eslint/no-floating-promises
-            audio.play();
+            // Play briefly to activate the element, then immediately pause.
+            // The rejection handler is intentionally empty — play() can reject if the
+            // browser requires a more specific user gesture; this is non-fatal since
+            // the audio context unlock is the primary goal, and the silent element is
+            // only a supplementary iOS ringer-switch workaround.
+            // eslint-disable-next-line github/no-then
+            audio.play().then(
+                () => audio.pause(),
+                () => {}
+            );
         }
 
         this.userGestureObservable.notifyObservers();

@@ -10,7 +10,7 @@ varying vNormalV: vec3f;
 
 varying vViewPos: vec4f;
 
-#if defined(POSITION) || defined(BUMP)
+#if defined(POSITION) || defined(BUMP) || defined(IRRADIANCE)
 varying vPositionW: vec3f;
 #endif
 
@@ -19,7 +19,7 @@ varying vCurrentPosition: vec4f;
 varying vPreviousPosition: vec4f;
 #endif
 
-#ifdef NEED_UV
+#if defined(ALPHATEST) && defined(NEED_UV)
 varying vUV: vec2f;
 #endif
 
@@ -62,11 +62,32 @@ uniform vTangentSpaceParams: vec2f;
     #if defined(ROUGHNESS) || defined(GLOSSINESS)
         uniform glossiness: f32;
     #endif
+    #ifdef MICROSURFACEAUTOMATIC
+        uniform autoMicroSurfaceColorFactor: vec3f;
+    #endif
+    #ifdef MICROSURFACEMAP
+        var microSurfaceSamplerSampler: sampler;
+        var microSurfaceSampler: texture_2d<f32>;
+        varying vMicroSurfaceUV: vec2f;
+        uniform microSurfaceLevel: f32;
+    #endif
 #endif
 
 #if defined(ALPHATEST) && defined(NEED_UV)
 var diffuseSamplerSampler: sampler;
 var diffuseSampler: texture_2d<f32>;
+uniform alphaCutOff: f32;
+#ifdef ALPHATESTFACTOR
+uniform alphaTestFactor: f32;
+#endif
+#endif
+
+#ifdef OBJECT_ID
+uniform objectId: f32;
+#include<objectIdFunctions>
+#endif
+#ifdef MESH_BLEND_TAG
+uniform meshBlendTag: i32;
 #endif
 
 #include<clipPlaneFragmentDeclaration>
@@ -75,13 +96,55 @@ var diffuseSampler: texture_2d<f32>;
 #include<bumpFragmentFunctions>
 #include<helperFunctions>
 
+// IBL includes for irradiance calculation
+#ifdef IRRADIANCE
+    #include<pbrFragmentReflectionDeclaration>
+    #ifdef REFLECTION
+        #ifdef USEIRRADIANCEMAP
+            #include<sceneUboDeclaration>
+            uniform reflectionMatrix: mat4x4f;
+            uniform vReflectionInfos: vec2f;
+            uniform vReflectionDominantDirection: vec3f;
+            #include<pbrBRDFFunctions>
+            #include<openpbrDielectricReflectance>
+            #include<pbrIBLFunctions>
+            #include<reflectionFunction>
+            #include<openpbrGeometryInfo>
+            #include<openpbrIblFunctions>
+        #elif defined(USESPHERICALFROMREFLECTIONMAP)
+            varying vEnvironmentIrradiance: vec3f;
+        #endif
+        #ifdef IBL_SHADOW_TEXTURE
+            var iblShadowSampler: texture_2d<f32>;
+            var iblShadowSamplerSampler: sampler;
+            uniform shadowTextureSize: vec2f;
+        #endif
+        #ifdef IRRADIANCE_SCATTER_MASK
+            uniform vSubsurfaceWeight: f32;
+            #include<samplerFragmentDeclaration>(_DEFINENAME_,SUBSURFACE_WEIGHT,_VARYINGNAME_,SubsurfaceWeight,_SAMPLERNAME_,subsurfaceWeight)
+            uniform vSubsurfaceScatterAnisotropy: f32;
+            uniform vTransmissionWeight: f32;
+            #include<samplerFragmentDeclaration>(_DEFINENAME_,TRANSMISSION_WEIGHT,_VARYINGNAME_,TransmissionWeight,_SAMPLERNAME_,transmissionWeight)
+            uniform vTransmissionScatterAnisotropy: f32;
+        #endif
+    #endif
+#endif
+
 
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
     #include<clipPlaneFragment>
 
     #ifdef ALPHATEST
-        if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a < 0.4) {
+        #ifdef ALPHAFROMRED
+            var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).r;
+        #else
+            var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a;
+        #endif
+        #ifdef ALPHATESTFACTOR
+            alphaTestValue *= uniforms.alphaTestFactor;
+        #endif
+        if (alphaTestValue < uniforms.alphaCutOff) {
             discard;
         }
     #endif
@@ -119,6 +182,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
     #ifdef POSITION
         fragData[POSITION_INDEX] =  vec4f(input.vPositionW, 1.0);
+    #endif
+
+    #ifdef OBJECT_ID
+        fragData[OBJECT_ID_INDEX] = encodeObjectId(uniforms.objectId);
     #endif
 
     #ifdef VELOCITY
@@ -181,7 +248,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             #ifdef ALBEDOTEXTURE
                 color = textureSample(albedoSampler, albedoSamplerSampler, input.vAlbedoUV).rgb;
                 #ifdef GAMMAALBEDO
-                    color = toLinearSpaceVec4(color);
+                    color = toLinearSpaceVec3(color);
                 #endif
             #endif
             #ifdef ALBEDOCOLOR
@@ -197,40 +264,169 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                 #ifdef GAMMAREFLECTIVITYTEXTURE
                     reflectivity = vec4f(toLinearSpaceVec3(reflectivity.rgb), reflectivity.a);
                 #endif
+                // The glossiness sources of PBRMaterial's reflectivity texture, with the same precedence as the material: the
+                // texture's alpha, or else the luminance of its color and the micro-surface texture.
+                #ifdef REFLECTIVITY_ALPHA_UNUSED
+                    reflectivity = vec4f(reflectivity.rgb, 1.0);
+                #endif
+                #ifdef MICROSURFACEAUTOMATIC
+                    // As computeDefaultMicroSurface, from the reflectivity color the material derives from the texture.
+                    reflectivity = vec4f(reflectivity.rgb, sqrt(getLuminance(uniforms.autoMicroSurfaceColorFactor * reflectivity.rgb)) * 0.95);
+                #endif
+                #ifdef MICROSURFACEMAP
+                    reflectivity = vec4f(reflectivity.rgb, reflectivity.a * textureSample(microSurfaceSampler, microSurfaceSamplerSampler, input.vMicroSurfaceUV).r * uniforms.microSurfaceLevel);
+                #endif
             #else 
                 #ifdef REFLECTIVITYCOLOR
                     reflectivity = vec4f(toLinearSpaceVec3(uniforms.reflectivityColor.xyz), 1.0);
                 #endif
             #endif
-            #ifdef GLOSSINESSS
-                reflectivity = vec4f(reflectivity.rgb, reflectivity.a * glossiness); 
+            #ifdef GLOSSINESS
+                // As the materials clamp their micro-surface.
+                reflectivity = vec4f(reflectivity.rgb, clamp(reflectivity.a * uniforms.glossiness, 0.0, 1.0));
             #endif
         #endif
         fragData[REFLECTIVITY_INDEX] = reflectivity;
     #endif
 
+    #ifdef IRRADIANCE
+        // Calculate environment irradiance for geometry buffer
+        var irradiance: vec3f = vec3f(0.0);
+        var irradiance_alpha: f32 = 1.0;
+        #ifdef REFLECTION
+            #ifdef IRRADIANCE_SCATTER_MASK
+                #ifndef BUMP
+                    // Sampling layer data requires uvOffset to be defined. In the geometry shader, it's only
+                    // defined in the bump fragment, so we'll define it here, if not already defined by the bump fragment.
+                    let uvOffset: vec2f = vec2f(0.0);
+                #endif
+                var vSubsurfaceColor: vec3f = vec3f(1.0);
+                var vSubsurfaceRadius: f32 = 0.0;
+                var vSubsurfaceRadiusScale: vec3f = vec3f(1.0);
+                // Rename uniforms.vSubsurfaceColor to vSubsurfaceColor
+                #include<openpbrSubsurfaceLayerData>(uniforms.vSubsurfaceColor, vSubsurfaceColor, uniforms.vSubsurfaceRadius, vSubsurfaceRadius, uniforms.vSubsurfaceRadiusScale, vSubsurfaceRadiusScale)
+                var vTransmissionDepth: f32 = 1.0;
+                var vTransmissionColor: vec3f = vec3f(1.0);
+                var vTransmissionScatter: vec3f = vec3f(0.0);
+                var vTransmissionDispersionScale: f32 = 0.0;
+                var vTransmissionDispersionAbbeNumber: f32 = 0.0;
+                #include<openpbrTransmissionLayerData>(uniforms.vTransmissionDispersionScale, vTransmissionDispersionScale, uniforms.vTransmissionDispersionAbbeNumber, vTransmissionDispersionAbbeNumber, uniforms.vTransmissionColor, vTransmissionColor, uniforms.vTransmissionDepth, vTransmissionDepth, uniforms.vTransmissionScatter\\., vTransmissionScatter.)
+            #endif
+            #ifdef IBL_SHADOW_TEXTURE
+                #ifdef COLORED_IBL_SHADOWS
+                    let iblShadowValue: vec3f = textureSample(iblShadowSampler, iblShadowSamplerSampler, fragmentInputs.position.xy / uniforms.shadowTextureSize).rgb;
+                #else
+                    let iblShadowValue: vec3f = vec3f(textureSample(iblShadowSampler, iblShadowSamplerSampler, fragmentInputs.position.xy / uniforms.shadowTextureSize).r);
+                #endif
+            #endif
+            #if defined(USEIRRADIANCEMAP)
+            
+                #ifdef IRRADIANCE_SCATTER_MASK
+                    // Bend the normal towards the view direction based on the anisotropy. This is mainly to mimick
+                    // backscattering when the anisotropy is negative.
+                    let bendAmount: f32 = subsurface_weight * -min(subsurface_scatter_anisotropy, 0.0);
+                    let mixedBendAmount: f32 = mix(bendAmount, -min(transmission_scatter_anisotropy, 0.0), transmission_weight);
+                    let viewVector: vec3f = normalize(scene.vEyePosition.xyz - input.vPositionW);
+                    let bentNormal: vec3f = mix(normalOutput, viewVector, mixedBendAmount * dot(normalOutput, viewVector));
+                #else
+                    let bentNormal: vec3f = normalOutput;
+                #endif
+                irradiance = sampleIrradiance(
+                    bentNormal
+                    #if defined(NORMAL) && defined(USESPHERICALINVERTEX)
+                        , input.vEnvironmentIrradiance
+                    #endif
+                    #if (defined(USESPHERICALFROMREFLECTIONMAP) && (!defined(NORMAL) || !defined(USESPHERICALINVERTEX))) || (defined(USEIRRADIANCEMAP) && defined(REFLECTIONMAP_3D))
+                        , uniforms.reflectionMatrix
+                    #endif
+                    #ifdef USEIRRADIANCEMAP
+                        , irradianceSampler
+                        , irradianceSamplerSampler
+                        #ifdef USE_IRRADIANCE_DOMINANT_DIRECTION
+                            , uniforms.vReflectionDominantDirection
+                        #endif
+                    #endif
+                    #ifdef REALTIME_FILTERING
+                        , uniforms.vReflectionFilteringInfo
+                        #ifdef IBL_CDF_FILTERING
+                            , icdfSampler
+                            , icdfSamplerSampler
+                        #endif
+                    #endif
+                    , uniforms.vReflectionInfos
+                    , input.vViewPos.xyz
+                    , 1.0
+                    , vec3f(1.0)
+                );
+            #elif defined(USESPHERICALFROMREFLECTIONMAP)
+                // Use pre-computed spherical harmonics irradiance from vertex shader
+                irradiance = input.vEnvironmentIrradiance;
+            #endif
+            #ifdef IBL_SHADOW_TEXTURE
+                irradiance *= iblShadowValue;
+            #endif
+            
+            #ifdef IRRADIANCE_SCATTER_MASK
+                irradiance_alpha = min(subsurface_weight + transmission_weight, 1.0);
+            #endif
+        #endif
+        fragData[IRRADIANCE_INDEX] = vec4f(irradiance, irradiance_alpha);
+    #endif
+
     #if SCENE_MRT_COUNT > 0
-        fragmentOutputs.fragData0 = fragData[0];
+        #if defined(MESH_BLEND_TAG) && MESH_BLEND_TAG_INDEX == 0
+            fragmentOutputs.fragData0 = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);
+        #else
+            fragmentOutputs.fragData0 = fragData[0];
+        #endif
     #endif
     #if SCENE_MRT_COUNT > 1
-        fragmentOutputs.fragData1 = fragData[1];
+        #if defined(MESH_BLEND_TAG) && MESH_BLEND_TAG_INDEX == 1
+            fragmentOutputs.fragData1 = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);
+        #else
+            fragmentOutputs.fragData1 = fragData[1];
+        #endif
     #endif
     #if SCENE_MRT_COUNT > 2
-        fragmentOutputs.fragData2 = fragData[2];
+        #if defined(MESH_BLEND_TAG) && MESH_BLEND_TAG_INDEX == 2
+            fragmentOutputs.fragData2 = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);
+        #else
+            fragmentOutputs.fragData2 = fragData[2];
+        #endif
     #endif
     #if SCENE_MRT_COUNT > 3
-        fragmentOutputs.fragData3 = fragData[3];
+        #if defined(MESH_BLEND_TAG) && MESH_BLEND_TAG_INDEX == 3
+            fragmentOutputs.fragData3 = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);
+        #else
+            fragmentOutputs.fragData3 = fragData[3];
+        #endif
     #endif
     #if SCENE_MRT_COUNT > 4
-        fragmentOutputs.fragData4 = fragData[4];
+        #if defined(MESH_BLEND_TAG) && MESH_BLEND_TAG_INDEX == 4
+            fragmentOutputs.fragData4 = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);
+        #else
+            fragmentOutputs.fragData4 = fragData[4];
+        #endif
     #endif
     #if SCENE_MRT_COUNT > 5
-        fragmentOutputs.fragData5 = fragData[5];
+        #if defined(MESH_BLEND_TAG) && MESH_BLEND_TAG_INDEX == 5
+            fragmentOutputs.fragData5 = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);
+        #else
+            fragmentOutputs.fragData5 = fragData[5];
+        #endif
     #endif
     #if SCENE_MRT_COUNT > 6
-        fragmentOutputs.fragData6 = fragData[6];
+        #if defined(MESH_BLEND_TAG) && MESH_BLEND_TAG_INDEX == 6
+            fragmentOutputs.fragData6 = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);
+        #else
+            fragmentOutputs.fragData6 = fragData[6];
+        #endif
     #endif
     #if SCENE_MRT_COUNT > 7
-        fragmentOutputs.fragData7 = fragData[7];
+        #if defined(MESH_BLEND_TAG) && MESH_BLEND_TAG_INDEX == 7
+            fragmentOutputs.fragData7 = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);
+        #else
+            fragmentOutputs.fragData7 = fragData[7];
+        #endif
     #endif
 }

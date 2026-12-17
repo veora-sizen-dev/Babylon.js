@@ -1,6 +1,6 @@
-import type { Nullable } from "../../types";
-import type { WebGPUEngine } from "../webgpuEngine";
-import type { WebGPUBufferManager } from "./webgpuBufferManager";
+import { type Nullable } from "../../types";
+import { type WebGPUEngine } from "../webgpuEngine";
+import { type WebGPUBufferManager } from "./webgpuBufferManager";
 import * as WebGPUConstants from "./webgpuConstants";
 import { WebGPUQuerySet } from "./webgpuQuerySet";
 
@@ -119,7 +119,7 @@ export class WebGPUOcclusionQuery {
         const querySet = this._querySet;
         if (querySet) {
             // Wait a bit before disposing of the queryset, in case some queries are still running for it
-            setTimeout(() => querySet.dispose, 1000);
+            setTimeout(() => querySet.dispose(), 1000);
         }
     }
 

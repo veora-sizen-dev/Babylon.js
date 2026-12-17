@@ -1,12 +1,13 @@
-import type { Nullable } from "../types";
-import type { InternalTexture } from "../Materials/Textures/internalTexture";
-import type { PostProcess } from "./postProcess";
-import { VertexBuffer } from "../Buffers/buffer";
+import { type Nullable } from "../types";
+import { type InternalTexture } from "../Materials/Textures/internalTexture";
+import { type PostProcess } from "./postProcess";
+import { VertexBuffer } from "../Buffers/buffer.pure";
 import { Constants } from "../Engines/constants";
-import type { DataBuffer } from "../Buffers/dataBuffer";
-import type { RenderTargetWrapper } from "../Engines/renderTargetWrapper";
+import { type DataBuffer } from "../Buffers/dataBuffer";
+import { type RenderTargetWrapper } from "../Engines/renderTargetWrapper";
+import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { Observable } from "../Misc/observable";
-import type { Scene } from "../scene";
+import { type Scene } from "../scene";
 
 /**
  * PostProcessManager is used to manage one or more post processes or post process pipelines
@@ -16,6 +17,7 @@ export class PostProcessManager {
     private _scene: Scene;
     private _indexBuffer: Nullable<DataBuffer>;
     private _vertexBuffers: { [key: string]: Nullable<VertexBuffer> } = {};
+    private readonly _activePostProcesses: PostProcess[] = [];
 
     /**
      * Creates a new instance PostProcess
@@ -56,6 +58,23 @@ export class PostProcessManager {
         this._indexBuffer = this._scene.getEngine().createIndexBuffer(indices);
     }
 
+    private _getActivePostProcesses(source: Nullable<PostProcess>[]): PostProcess[] {
+        const activePostProcesses = this._activePostProcesses;
+        activePostProcesses.length = 0;
+
+        for (let index = 0; index < source.length; index++) {
+            const postProcess = source[index];
+            if (postProcess) {
+                activePostProcesses.push(postProcess);
+            }
+        }
+
+        return activePostProcesses;
+    }
+
+    /**
+     * Observable raised before post processes are rendered.
+     */
     public onBeforeRenderObservable = new Observable<PostProcessManager>();
 
     /**
@@ -86,9 +105,7 @@ export class PostProcessManager {
             return false;
         }
 
-        postProcesses = postProcesses || <Nullable<PostProcess[]>>camera._postProcesses.filter((pp) => {
-                return pp != null;
-            });
+        postProcesses = postProcesses || this._getActivePostProcesses(camera._postProcesses);
 
         if (!postProcesses || postProcesses.length === 0 || !this._scene.postProcessesEnabled) {
             return false;
@@ -118,13 +135,37 @@ export class PostProcessManager {
         doNotBindFrambuffer = false,
         numPostsProcesses = postProcesses.length
     ): void {
+        this._directRender(postProcesses, targetTexture, null, false, faceIndex, undefined, forceFullscreenViewport, lodLevel, doNotBindFrambuffer, numPostsProcesses);
+    }
+
+    /** @internal */
+    public _directRender(
+        postProcesses: PostProcess[],
+        targetTexture: Nullable<RenderTargetWrapper>,
+        output: Nullable<RenderTargetTexture> | undefined,
+        presentToCamera: boolean,
+        faceIndex = 0,
+        layer?: number,
+        forceFullscreenViewport = false,
+        lodLevel = 0,
+        doNotBindFrambuffer = false,
+        numPostsProcesses = postProcesses.length
+    ): void {
         const engine = this._scene.getEngine();
 
         for (let index = 0; index < numPostsProcesses; index++) {
             if (index < postProcesses.length - 1) {
                 postProcesses[index + 1].activate(this._scene.activeCamera || this._scene, targetTexture?.texture);
             } else {
-                if (targetTexture) {
+                if (presentToCamera) {
+                    if (output !== undefined && output !== this._scene.activeCamera?.outputRenderTarget) {
+                        this._scene._bindFrameBuffer(this._scene.activeCamera, postProcesses[index].isReady(), output);
+                    } else {
+                        this._scene._bindFrameBuffer(this._scene.activeCamera, postProcesses[index].isReady());
+                    }
+                } else if (output) {
+                    output._bindFrameBuffer(faceIndex, layer, forceFullscreenViewport);
+                } else if (targetTexture) {
                     engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport, lodLevel);
                 } else if (!doNotBindFrambuffer) {
                     engine.restoreDefaultFramebuffer();
@@ -161,6 +202,9 @@ export class PostProcessManager {
      * @param faceIndex The index of the face to bind the target texture to.
      * @param postProcesses The array of post processes to render.
      * @param forceFullscreenViewport force gl.viewport to be full screen eg. 0,0,textureWidth,textureHeight (default: false)
+     * @param layer Explicit output slice when rendering an array or volume texture.
+     * @param presentToCamera Use the scene's camera bind-and-clear when pre-pass deferred it to presentation.
+     * @param outputRenderTarget Optional settled camera output render target to present to (defaults to camera.outputRenderTarget).
      * @internal
      */
     public _finalizeFrame(
@@ -168,7 +212,10 @@ export class PostProcessManager {
         targetTexture?: RenderTargetWrapper,
         faceIndex?: number,
         postProcesses?: Array<PostProcess>,
-        forceFullscreenViewport = false
+        forceFullscreenViewport = false,
+        layer?: number,
+        presentToCamera = false,
+        outputRenderTarget?: Nullable<RenderTargetTexture>
     ): void {
         const camera = this._scene.activeCamera;
 
@@ -178,11 +225,7 @@ export class PostProcessManager {
 
         this.onBeforeRenderObservable.notifyObservers(this);
 
-        postProcesses =
-            postProcesses ||
-            camera._postProcesses.filter((pp) => {
-                return pp != null;
-            });
+        postProcesses = postProcesses || this._getActivePostProcesses(camera._postProcesses);
         if (postProcesses.length === 0 || !this._scene.postProcessesEnabled) {
             return;
         }
@@ -195,7 +238,21 @@ export class PostProcessManager {
                 pp._outputTexture = postProcesses[index + 1].activate(camera, targetTexture?.texture);
             } else {
                 if (targetTexture) {
-                    engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport);
+                    const output = outputRenderTarget !== undefined ? outputRenderTarget : camera.outputRenderTarget;
+                    if (output?.renderTarget === targetTexture && faceIndex === undefined && layer === undefined) {
+                        // The camera target owns the layer selection (e.g. one eye of a projection layer).
+                        if (presentToCamera && !doNotPresent && output.getViewCount() === 1) {
+                            if (output !== camera.outputRenderTarget) {
+                                this._scene._bindFrameBuffer(camera, pp.isReady(), output);
+                            } else {
+                                this._scene._bindFrameBuffer(camera, pp.isReady());
+                            }
+                        } else {
+                            output._bindFrameBuffer(undefined, undefined, forceFullscreenViewport);
+                        }
+                    } else {
+                        engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport, 0, layer);
+                    }
                     pp._outputTexture = targetTexture;
                 } else {
                     engine.restoreDefaultFramebuffer();

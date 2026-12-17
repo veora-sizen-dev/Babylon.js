@@ -8,6 +8,19 @@ interface WebGL2RenderingContext extends WebGL2RenderingContextBase {
     RGBA32F: typeof WebGL2RenderingContext.RGBA32F;
     DEPTH24_STENCIL8: typeof WebGL2RenderingContext.DEPTH24_STENCIL8;
     COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_5x4_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_5x5_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_6x5_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_6x6_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_8x5_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_8x6_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_8x8_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_10x5_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_10x6_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_10x8_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_10x10_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_12x10_KHR: number;
+    COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR: number;
     COMPRESSED_SRGB_S3TC_DXT1_EXT: number;
     COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: number;
     COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: number;
@@ -37,6 +50,20 @@ interface WebGL2RenderingContext extends WebGL2RenderingContextBase {
     enableIndexed(target: GLenum, index: GLuint): void;
 }
 
+interface WebGLRenderingContextBase {
+    getExtension(extensionName: "EXT_clip_control"): EXT_clip_control | null;
+}
+
+interface EXT_clip_control {
+    readonly LOWER_LEFT_EXT: 0x8ca1;
+    readonly UPPER_LEFT_EXT: 0x8ca2;
+    readonly NEGATIVE_ONE_TO_ONE_EXT: 0x935e;
+    readonly ZERO_TO_ONE_EXT: 0x935f;
+    readonly CLIP_ORIGIN_EXT: 0x935c;
+    readonly CLIP_DEPTH_MODE_EXT: 0x935d;
+    clipControlEXT(origin: GLenum, depth: GLenum): void;
+}
+
 interface EXT_disjoint_timer_query {
     QUERY_COUNTER_BITS_EXT: number;
     TIME_ELAPSED_EXT: number;
@@ -54,10 +81,13 @@ interface EXT_disjoint_timer_query {
 
 interface WebGLProgram {
     __SPECTOR_rebuildProgram?:
-        | ((vertexSourceCode: string, fragmentSourceCode: string, onCompiled: (program: WebGLProgram) => void, onError: (message: string) => void) => void)
-        | null;
+        ((vertexSourceCode: string, fragmentSourceCode: string, onCompiled: (program: WebGLProgram) => void, onError: (message: string) => void) => void) | null;
 }
 
 interface WebGLUniformLocation {
     _currentState: any;
+    /** The units of the sampler uniforms of its program, if it is the location of a sampler (see WebGLPipelineContext._samplerUnits) */
+    _samplerUnits?: number[];
+    /** The index of its sampler in _samplerUnits */
+    _samplerIndex?: number;
 }

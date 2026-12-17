@@ -1,10 +1,9 @@
 /* eslint-disable @typescript-eslint/naming-convention */
-import type { Nullable } from "../types";
-import type { IPipelineContext } from "./IPipelineContext";
-import type { _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
+import { type Nullable } from "../types";
+import { type IPipelineContext } from "./IPipelineContext";
+import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { WebGLPipelineContext } from "./WebGL/webGLPipelineContext";
-import type { _LoadFile } from "./abstractEngine.functions";
-import { _ConcatenateShader } from "./abstractEngine.functions";
+import { type _LoadFile, _ConcatenateShader } from "./abstractEngine.functions";
 
 /**
  * @internal
@@ -266,9 +265,10 @@ export function _finalizePipelineContext(pipelineContext: WebGLPipelineContext, 
     pipelineContext.vertexShader = undefined;
     pipelineContext.fragmentShader = undefined;
 
-    if (pipelineContext.onCompiled) {
-        pipelineContext.onCompiled();
+    const onCompiled = pipelineContext.onCompiled;
+    if (onCompiled) {
         pipelineContext.onCompiled = undefined;
+        onCompiled();
     }
 }
 

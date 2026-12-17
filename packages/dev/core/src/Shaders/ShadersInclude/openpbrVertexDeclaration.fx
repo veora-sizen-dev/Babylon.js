@@ -72,9 +72,29 @@ uniform vec2 vTransmissionDepthInfos;
 uniform mat4 transmissionDepthMatrix;
 #endif
 
+#ifdef TRANSMISSION_SCATTER
+uniform vec2 vTransmissionScatterInfos;
+uniform mat4 transmissionScatterMatrix;
+#endif
+
 #ifdef TRANSMISSION_DISPERSION_SCALE
 uniform vec2 vTransmissionDispersionScaleInfos;
 uniform mat4 transmissionDispersionScaleMatrix;
+#endif
+
+#ifdef SUBSURFACE_WEIGHT
+uniform vec2 vSubsurfaceWeightInfos;
+uniform mat4 subsurfaceWeightMatrix;
+#endif
+
+#ifdef SUBSURFACE_COLOR
+uniform vec2 vSubsurfaceColorInfos;
+uniform mat4 subsurfaceColorMatrix;
+#endif
+
+#ifdef SUBSURFACE_RADIUS_SCALE
+uniform vec2 vSubsurfaceRadiusScaleInfos;
+uniform mat4 subsurfaceRadiusScaleMatrix;
 #endif
 
 #ifdef COAT_WEIGHT
@@ -137,6 +157,11 @@ uniform vec2 vGeometryCoatNormalInfos;
 uniform mat4 geometryCoatNormalMatrix;
 #endif
 
+#ifdef GEOMETRY_COAT_TANGENT
+uniform vec2 vGeometryCoatTangentInfos;
+uniform mat4 geometryCoatTangentMatrix;
+#endif
+
 #ifdef THIN_FILM_WEIGHT
 uniform vec2 vThinFilmWeightInfos;
 uniform mat4 thinFilmWeightMatrix;
@@ -162,6 +187,7 @@ uniform float pointSize;
 #endif
 
 uniform vec4 cameraInfo;
+uniform vec4 vTextureRepetitionHexTilingParams;
 
 // Reflection
 #ifdef REFLECTION

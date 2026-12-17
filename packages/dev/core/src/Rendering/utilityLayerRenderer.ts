@@ -1,18 +1,15 @@
-import type { IDisposable } from "../scene";
-import { Scene } from "../scene";
-import type { Nullable } from "../types";
-import type { Observer } from "../Misc/observable";
-import { Observable } from "../Misc/observable";
-import type { PointerInfoPre } from "../Events/pointerEvents";
-import { PointerInfo, PointerEventTypes } from "../Events/pointerEvents";
+import { type IDisposable, Scene } from "../scene.pure";
+import { type Nullable } from "../types";
+import { type Observer, Observable } from "../Misc/observable";
+import { type PointerInfoPre, PointerInfo, PointerEventTypes } from "../Events/pointerEvents";
 import { PickingInfo } from "../Collisions/pickingInfo";
-import type { AbstractMesh } from "../Meshes/abstractMesh";
+import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { EngineStore } from "../Engines/engineStore";
-import { HemisphericLight } from "../Lights/hemisphericLight";
-import { Vector3 } from "../Maths/math.vector";
-import type { Camera } from "../Cameras/camera";
-import { Color3 } from "../Maths/math.color";
-import type { IPointerEvent } from "../Events/deviceInputEvents";
+import { HemisphericLight } from "../Lights/hemisphericLight.pure";
+import { Vector3 } from "../Maths/math.vector.pure";
+import { type Camera } from "../Cameras/camera";
+import { Color3 } from "../Maths/math.color.pure";
+import { type IPointerEvent } from "../Events/deviceInputEvents";
 
 /**
  * Renders a layer on top of an existing scene
@@ -406,7 +403,7 @@ export class UtilityLayerRenderer implements IDisposable {
         this.onPointerOutObservable.clear();
 
         if (this._afterRenderObserver) {
-            this.originalScene.onAfterCameraRenderObservable.remove(this._afterRenderObserver);
+            this.originalScene.onAfterRenderCameraObservable.remove(this._afterRenderObserver);
         }
         if (this._sceneDisposeObserver) {
             this.originalScene.onDisposeObservable.remove(this._sceneDisposeObserver);

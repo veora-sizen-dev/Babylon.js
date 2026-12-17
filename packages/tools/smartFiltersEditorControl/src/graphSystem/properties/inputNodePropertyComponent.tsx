@@ -1,15 +1,15 @@
 import * as react from "react";
 import { LineContainerComponent } from "../../sharedComponents/lineContainerComponent.js";
 import { GeneralPropertyTabComponent, GenericPropertyComponent } from "./genericNodePropertyComponent.js";
-import type { IPropertyComponentProps } from "shared-ui-components/nodeGraphSystem/interfaces/propertyComponentProps";
+import { type IPropertyComponentProps } from "shared-ui-components/nodeGraphSystem/interfaces/propertyComponentProps";
 import { OptionsLine } from "shared-ui-components/lines/optionsLineComponent.js";
-import type { IInspectableOptions } from "core/Misc/iInspectable.js";
-import { ConnectionPointType, type AnyInputBlock } from "smart-filters";
+import { type IInspectableOptions } from "core/Misc/iInspectable.js";
+import { ConnectionPointType, type AnyInputBlock, GetSmartFilterEditableProperties } from "smart-filters";
 import { Color3PropertyTabComponent } from "../../components/propertyTab/properties/color3PropertyTabComponent.js";
 import { Color4PropertyTabComponent } from "../../components/propertyTab/properties/color4PropertyTabComponent.js";
 import { ImageSourcePropertyTabComponent } from "../../components/propertyTab/properties/imageSourcePropertyTabComponent.js";
 import { FloatPropertyTabComponent } from "../../components/propertyTab/properties/floatPropertyTabComponent.js";
-import type { StateManager } from "shared-ui-components/nodeGraphSystem/stateManager";
+import { type StateManager } from "shared-ui-components/nodeGraphSystem/stateManager";
 import { Vector2PropertyTabComponent } from "../../components/propertyTab/properties/vector2PropertyTabComponent.js";
 import { LazyTextInputLineComponent } from "../../sharedComponents/lazyTextInputLineComponent.js";
 
@@ -30,9 +30,9 @@ export class InputPropertyComponent extends react.Component<IPropertyComponentPr
     }
 
     override render() {
-        // If this InputBlock has our reserved _propStore, it means it uses @editableProperty to define its properties
+        // If this InputBlock has editable properties, it means it uses @editableProperty to define its properties
         // So we will assume that the developer of that InputBlock intends to use the GenericPropertyComponent
-        if (this.props.nodeData.data._propStore) {
+        if (GetSmartFilterEditableProperties(this.props.nodeData.data).length) {
             return <GenericPropertyComponent stateManager={this.props.stateManager} nodeData={this.props.nodeData} />;
         }
 

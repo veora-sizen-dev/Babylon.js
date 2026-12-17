@@ -1,30 +1,46 @@
 import { Logger } from "../Misc/logger";
-import type { Scene } from "../scene";
-import type { Effect, IEffectCreationOptions } from "./effect";
-import type { AbstractMesh } from "../Meshes/abstractMesh";
+import { type Scene } from "../scene";
+import { type Effect, type IEffectCreationOptions } from "./effect";
+import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { Constants } from "../Engines/constants";
 import { EngineStore } from "../Engines/engineStore";
-import type { Mesh } from "../Meshes/mesh";
-import type { UniformBuffer } from "./uniformBuffer";
-import type { BaseTexture } from "./Textures/baseTexture";
-import type { PrePassConfiguration } from "./prePassConfiguration";
-import type { Light } from "../Lights/light";
-import type { MaterialDefines } from "./materialDefines";
-import type { EffectFallbacks } from "./effectFallbacks";
+import { type Mesh } from "../Meshes/mesh";
+import { type UniformBuffer } from "./uniformBuffer";
+import { type BaseTexture } from "./Textures/baseTexture";
+import { type PrePassConfiguration } from "./prePassConfiguration";
+import { type Light } from "../Lights/light";
+import { type MaterialDefines } from "./materialDefines";
+import { type EffectFallbacks } from "./effectFallbacks";
 import { LightConstants } from "../Lights/lightConstants";
-import type { AbstractEngine } from "../Engines/abstractEngine";
-import type { Material } from "./material";
-import type { Nullable } from "../types";
+import { type AbstractEngine } from "../Engines/abstractEngine";
+import { type Material } from "./material";
+import { type Nullable } from "../types";
 import { PrepareDefinesForClipPlanes } from "./clipPlaneMaterialHelper";
-import type { MorphTargetManager } from "../Morph/morphTargetManager";
-import type { IColor3Like } from "core/Maths/math.like";
+import { type MorphTargetManager } from "../Morph/morphTargetManager";
+import { type IColor3Like } from "core/Maths/math.like";
 import { MaterialFlags } from "./materialFlags";
-import { Texture } from "./Textures/texture";
-import type { CubeTexture } from "./Textures/cubeTexture";
-import type { Color3 } from "core/Maths/math.color";
+import { type CubeTexture } from "./Textures/cubeTexture";
+import { type Color3 } from "core/Maths/math.color";
+import { ShaderLanguage } from "./shaderLanguage";
+import { type Camera } from "../Cameras/camera";
+import { type RenderTargetTexture } from "./Textures/renderTargetTexture";
+import { type ThinTexture } from "./Textures/thinTexture";
 
-// For backwards compatibility, we export everything from the pure version of this file.
-export * from "./materialHelper.functions.pure";
+/**
+ * Binds the logarithmic depth information from the scene to the effect for the given defines.
+ * @param defines The generated defines used in the effect
+ * @param effect The effect we are binding the data to
+ * @param scene The scene we are willing to render with logarithmic scale for
+ */
+export function BindLogDepth(defines: any, effect: Effect, scene: Scene): void {
+    if (!defines || defines["LOGARITHMICDEPTH"] || (defines.indexOf && defines.indexOf("LOGARITHMICDEPTH") >= 0)) {
+        const camera = scene.activeCamera as Camera;
+        if (camera.mode === Constants.ORTHOGRAPHIC_CAMERA) {
+            Logger.Error("Logarithmic depth is not compatible with orthographic cameras!", 20);
+        }
+        effect.setFloat("logarithmicDepthConstant", 2.0 / (Math.log(camera.maxZ + 1.0) / Math.LN2));
+    }
+}
 
 // Temps
 const TempFogColor: IColor3Like = { r: 0, g: 0, b: 0 };
@@ -330,7 +346,7 @@ export function BindIBLParameters(
                 }
             } else if (usePBR) {
                 // If we're using an irradiance map with a dominant direction assigned, set it.
-                if (defines.USEIRRADIANCEMAP && defines.USE_IRRADIANCE_DOMINANT_DIRECTION) {
+                if (defines.USEIRRADIANCEMAP && defines.USE_IRRADIANCE_DOMINANT_DIRECTION && reflectionTexture.irradianceTexture) {
                     ubo.updateVector3("vReflectionDominantDirection", reflectionTexture.irradianceTexture!._dominantDirection!);
                 }
             }
@@ -443,10 +459,10 @@ export function BindBonesParameters(mesh?: AbstractMesh, effect?: Effect, prePas
     if (mesh.useBones && mesh.computeBonesUsingShaders && mesh.skeleton) {
         const skeleton = mesh.skeleton;
 
-        if (skeleton.isUsingTextureForMatrices && effect.getUniformIndex("boneTextureWidth") > -1) {
+        if (skeleton.isUsingTextureForMatrices && effect.getUniformIndex("boneTextureInfo") > -1) {
             const boneTexture = skeleton.getTransformMatrixTexture(mesh);
             effect.setTexture("boneSampler", boneTexture);
-            effect.setFloat("boneTextureWidth", 4.0 * (skeleton.bones.length + 1));
+            effect.setFloat2("boneTextureInfo", skeleton._textureWidth, skeleton._textureHeight);
         } else {
             const matrices = skeleton.getTransformMatrices(mesh);
 
@@ -485,6 +501,101 @@ export function BindLightProperties(light: Light, effect: Effect, lightIndex: nu
  */
 export function BindLight(light: Light, lightIndex: number, scene: Scene, effect: Effect, useSpecular: boolean, receiveShadows = true): void {
     light._bindLight(lightIndex, scene, effect, useSpecular, receiveShadows);
+}
+
+/**
+ * Uniform buffers the vertex stage binds in addition to the per-light ones: Scene, Mesh, Material and
+ * LeftOver. Used to work out how many lights still fit within the device's per-stage uniform buffer limit.
+ *
+ * LeftOver is the buffer WebGPU's shader processor synthesises for uniforms declared outside of a uniform
+ * block; it is given both vertex and fragment visibility as soon as any such uniform exists in either stage,
+ * which is the case for virtually every material (per-light shadow matrices, logarithmicDepthConstant,
+ * vClipPlane and so on).
+ * It is counted unconditionally: reserving one buffer too many merely costs a light in the rare shader that
+ * has no leftover uniforms, whereas reserving one too few brings back the black screen this guards against.
+ */
+const _NonLightVertexUniformBufferCount = 4;
+
+/** Light counts already warned about, per engine, so the warning is emitted once. */
+const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<number>>();
+
+/**
+ * Returns the number of simultaneous lights the engine can actually render, which may be lower than the
+ * requested maximum.
+ *
+ * Engines that declare one uniform buffer per light in the vertex shader (WebGPU, through
+ * lightVxUboDeclaration) are bounded by maxUniformBuffersPerShaderStage: past that limit every pipeline
+ * creation is rejected by the WebGPU validator and nothing renders at all, with only a CreateBindGroupLayout
+ * validation error to go on. maxUniformBuffersPerShaderStage is 12 both as the WebGPU spec default and as
+ * the maximum a D3D12 adapter reports, so it cannot be raised through requiredLimits either.
+ * @param scene The scene that will be rendered
+ * @param maxSimultaneousLights The requested maximum number of simultaneous lights
+ * @returns The number of simultaneous lights supported, clamped to the engine's capabilities
+ */
+export function GetSupportedSimultaneousLights(scene: Scene, maxSimultaneousLights: number): number {
+    const maxUniformBuffersPerShaderStage = scene.getEngine().getCaps().maxUniformBuffersPerShaderStage;
+
+    // Engines that do not report the limit (WebGL, native) do not enforce it: leave the count untouched.
+    // Tested against null rather than for truthiness so that a limit of 0, however unlikely, still clamps.
+    if (maxUniformBuffersPerShaderStage == null) {
+        return maxSimultaneousLights;
+    }
+
+    // Keep at least one light: a scene lit by a single light is far more useful than an unlit one, and it
+    // matches what the device can do even with an unusually low reported limit.
+    const supported = Math.max(maxUniformBuffersPerShaderStage - _NonLightVertexUniformBufferCount, 1);
+
+    return Math.min(maxSimultaneousLights, supported);
+}
+
+/**
+ * Decides, for each light with cascaded shadows (SHADOWCSM define), whether WGSL receivers read the cascades from the
+ * CascadedShadowGenerator's own uniform buffer (SHADOWCSMUBO define) or from effect uniforms, as GLSL receivers do.
+ *
+ * The cascades buffer is one more uniform buffer per CSM light, declared in both stages. It is only used while it fits
+ * within maxUniformBuffersPerShaderStage next to the light buffers and the four buffers GetSupportedSimultaneousLights
+ * reserves (in a WGSL material shader: Scene, Mesh, Internals and LeftOver). Every light that fits without cascades
+ * buffers still fits, and the CSM lights past the limit keep the effect uniforms.
+ * @param scene The scene that will be rendered
+ * @param defines The defines to update
+ * @param lightCount The number of lights the effect is prepared for
+ */
+function PrepareDefinesForCascadesUniformBuffers(scene: Scene, defines: any, lightCount: number): void {
+    const maxUniformBuffersPerShaderStage = scene.getEngine().getCaps().maxUniformBuffersPerShaderStage;
+
+    // Engines that do not report the limit (WebGL, native) have no WGSL receivers.
+    let freeUniformBuffers = maxUniformBuffersPerShaderStage == null ? 0 : maxUniformBuffersPerShaderStage - _NonLightVertexUniformBufferCount - lightCount;
+
+    for (let lightIndex = 0; lightIndex < lightCount; lightIndex++) {
+        const useCascadesBuffer = !!defines["SHADOWCSM" + lightIndex] && freeUniformBuffers > 0;
+        defines["SHADOWCSMUBO" + lightIndex] = useCascadesBuffer;
+        if (useCascadesBuffer) {
+            freeUniformBuffers--;
+        }
+    }
+}
+
+function WarnAboutClampedLights(engine: AbstractEngine, requested: number, supported: number, lightsInUse: number): void {
+    let warned = _LightBudgetWarnedEngines.get(engine);
+    if (!warned) {
+        warned = new Set<number>();
+        _LightBudgetWarnedEngines.set(engine, warned);
+    }
+    if (warned.has(lightsInUse)) {
+        return;
+    }
+    warned.add(lightsInUse);
+
+    // Report the lights actually affecting the mesh, not maxSimultaneousLights: the per-light uniform buffers
+    // are declared per light in use, so a very high cap on a mesh with fewer lights would overstate the cost.
+    Logger.Warn(
+        `maxSimultaneousLights is ${requested} but this engine supports at most ${supported} simultaneous lights. ` +
+            `Each light declares its own uniform buffer in the vertex shader, so the ${lightsInUse} lights affecting this mesh plus ` +
+            `the scene, mesh, material and leftover buffers would need ${lightsInUse + _NonLightVertexUniformBufferCount} uniform buffers, over ` +
+            `the device limit of ${engine.getCaps().maxUniformBuffersPerShaderStage} per shader stage. The light count has been clamped ` +
+            `to ${supported}, so the extra lights will not contribute to the render. Set maxSimultaneousLights to ${supported} or less ` +
+            `to silence this warning.`
+    );
 }
 
 /**
@@ -531,7 +642,7 @@ export function PrepareAttributesForBones(attribs: string[], mesh: AbstractMesh,
  */
 export function PrepareAttributesForInstances(attribs: string[], defines: MaterialDefines): void {
     if (defines["INSTANCES"] || defines["THIN_INSTANCES"]) {
-        PushAttributesForInstances(attribs, !!defines["PREPASS_VELOCITY"]);
+        PushAttributesForInstances(attribs, !!defines["PREPASS_VELOCITY"] || !!defines["PREPASS_VELOCITY_LINEAR"]);
     }
 
     if (defines.INSTANCESCOLOR) {
@@ -636,12 +747,95 @@ export function PrepareDefinesForMisc(
         defines["RIGHT_HANDED"] = scene.useRightHandedSystem;
 
         const indexBuffer = renderingMesh?.geometry?.getIndexBuffer();
+        const isUnIndexed = renderingMesh ? (renderingMesh as any).isUnIndexed : false;
 
-        defines["VERTEX_PULLING_USE_INDEX_BUFFER"] = !!indexBuffer;
-        defines["VERTEX_PULLING_INDEX_BUFFER_32BITS"] = indexBuffer ? indexBuffer.is32Bits : false;
+        defines["VERTEX_PULLING_USE_INDEX_BUFFER"] = !!indexBuffer && !isUnIndexed;
+        defines["VERTEX_PULLING_INDEX_BUFFER_32BITS"] = indexBuffer && !isUnIndexed ? indexBuffer.is32Bits : false;
 
         defines["VERTEXOUTPUT_INVARIANT"] = !!setVertexOutputInvariant;
     }
+}
+
+/**
+ * Checks whether the texture resources used by the lights that will affect the given mesh are ready.
+ * This mirrors the light iteration performed by {@link PrepareDefinesForLights} and {@link BindLights}:
+ * it only considers lights that can affect the mesh (already filtered into `mesh.lightSources`)
+ * and respects the material's `maxSimultaneousLights` cap and the `disableLighting` flag.
+ * @param scene The scene the mesh belongs to
+ * @param mesh The mesh to check
+ * @param maxSimultaneousLights The material's max simultaneous lights cap
+ * @param disableLighting Whether lighting is disabled for the material
+ * @returns true if all affecting lights report their textures are ready
+ */
+export function AreLightsTexturesReady(scene: Scene, mesh: AbstractMesh, maxSimultaneousLights: number, disableLighting = false): boolean {
+    if (!scene.lightsEnabled || disableLighting) {
+        return true;
+    }
+    const lights = mesh.lightSources;
+    const count = Math.min(lights.length, maxSimultaneousLights);
+    for (let i = 0; i < count; i++) {
+        if (!lights[i].areLightTexturesReady()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Checks whether the lights in the light slots of a material's shader are ready, such as the LTC textures of area
+ * lights or the batches of clustered light containers. It considers the same lights as {@link PrepareDefinesForLights}:
+ * the lights that can affect the mesh, up to the material's `maxSimultaneousLights` cap as clamped by
+ * {@link GetSupportedSimultaneousLights}, so a light the shader leaves out can't keep the material from becoming ready.
+ * @param scene The scene the mesh belongs to
+ * @param mesh The mesh to check
+ * @param maxSimultaneousLights The material's max simultaneous lights cap
+ * @param disableLighting Whether lighting is disabled for the material
+ * @returns true if all the lights in the light slots are ready
+ */
+export function AreLightsReady(scene: Scene, mesh: AbstractMesh, maxSimultaneousLights: number, disableLighting = false): boolean {
+    if (!scene.lightsEnabled || disableLighting) {
+        return true;
+    }
+    const lights = mesh.lightSources;
+    const count = Math.min(lights.length, GetSupportedSimultaneousLights(scene, maxSimultaneousLights));
+    for (let i = 0; i < count; i++) {
+        if (!lights[i]._isReady()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @internal
+ * Removes a light slot from the defines: the shader then has no code for the slot, and no light is bound in it.
+ * @param defines the defines to update
+ * @param lightIndex the index of the light slot
+ */
+export function _ResetLightSlotDefines(defines: any, lightIndex: number): void {
+    defines["LIGHT" + lightIndex] = false;
+    defines["HEMILIGHT" + lightIndex] = false;
+    defines["POINTLIGHT" + lightIndex] = false;
+    defines["DIRLIGHT" + lightIndex] = false;
+    defines["SPOTLIGHT" + lightIndex] = false;
+    defines["AREALIGHT" + lightIndex] = false;
+    defines["CLUSTLIGHT" + lightIndex] = false;
+    defines["SHADOW" + lightIndex] = false;
+    defines["SHADOWCSM" + lightIndex] = false;
+    defines["SHADOWCSMDEBUG" + lightIndex] = false;
+    defines["SHADOWCSMNUM_CASCADES" + lightIndex] = false;
+    defines["SHADOWCSMUSESHADOWMAXZ" + lightIndex] = false;
+    defines["SHADOWCSMNOBLEND" + lightIndex] = false;
+    defines["SHADOWCSM_RIGHTHANDED" + lightIndex] = false;
+    defines["SHADOWCSMUBO" + lightIndex] = false;
+    defines["SHADOWPCF" + lightIndex] = false;
+    defines["SHADOWPCSS" + lightIndex] = false;
+    defines["SHADOWPOISSON" + lightIndex] = false;
+    defines["SHADOWESM" + lightIndex] = false;
+    defines["SHADOWCLOSEESM" + lightIndex] = false;
+    defines["SHADOWCUBE" + lightIndex] = false;
+    defines["SHADOWLOWQUALITY" + lightIndex] = false;
+    defines["SHADOWMEDIUMQUALITY" + lightIndex] = false;
 }
 
 /**
@@ -659,6 +853,11 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
         return defines._needNormals;
     }
 
+    // Some engines cannot render as many lights as requested (see GetSupportedSimultaneousLights). Clamp the
+    // count so the scene renders with fewer lights, rather than failing pipeline creation and rendering nothing.
+    const requestedSimultaneousLights = maxSimultaneousLights;
+    maxSimultaneousLights = GetSupportedSimultaneousLights(scene, maxSimultaneousLights);
+
     let lightIndex = 0;
     const state = {
         needNormals: defines._needNormals, // prevents overriding previous reflection or other needs for normals
@@ -669,6 +868,12 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
     };
 
     if (scene.lightsEnabled && !disableLighting) {
+        // Only worth telling the user about the clamp when lights are actually being dropped because of it:
+        // the per-light uniform buffers are declared per light in use, not per maxSimultaneousLights.
+        if (mesh.lightSources.length > maxSimultaneousLights && maxSimultaneousLights < requestedSimultaneousLights) {
+            WarnAboutClampedLights(scene.getEngine(), requestedSimultaneousLights, maxSimultaneousLights, Math.min(mesh.lightSources.length, requestedSimultaneousLights));
+        }
+
         for (const light of mesh.lightSources) {
             PrepareDefinesForLight(scene, mesh, light, lightIndex, defines, specularSupported, state);
 
@@ -682,33 +887,14 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
     defines["SPECULARTERM"] = state.specularEnabled;
     defines["SHADOWS"] = state.shadowEnabled;
 
+    PrepareDefinesForCascadesUniformBuffers(scene, defines, lightIndex);
+
     // Resetting all other lights if any
     const maxLightCount = Math.max(maxSimultaneousLights, defines["MAXLIGHTCOUNT"] || 0);
 
     for (let index = lightIndex; index < maxLightCount; index++) {
         if (defines["LIGHT" + index] !== undefined) {
-            defines["LIGHT" + index] = false;
-            defines["HEMILIGHT" + index] = false;
-            defines["POINTLIGHT" + index] = false;
-            defines["DIRLIGHT" + index] = false;
-            defines["SPOTLIGHT" + index] = false;
-            defines["AREALIGHT" + index] = false;
-            defines["CLUSTLIGHT" + index] = false;
-            defines["SHADOW" + index] = false;
-            defines["SHADOWCSM" + index] = false;
-            defines["SHADOWCSMDEBUG" + index] = false;
-            defines["SHADOWCSMNUM_CASCADES" + index] = false;
-            defines["SHADOWCSMUSESHADOWMAXZ" + index] = false;
-            defines["SHADOWCSMNOBLEND" + index] = false;
-            defines["SHADOWCSM_RIGHTHANDED" + index] = false;
-            defines["SHADOWPCF" + index] = false;
-            defines["SHADOWPCSS" + index] = false;
-            defines["SHADOWPOISSON" + index] = false;
-            defines["SHADOWESM" + index] = false;
-            defines["SHADOWCLOSEESM" + index] = false;
-            defines["SHADOWCUBE" + index] = false;
-            defines["SHADOWLOWQUALITY" + index] = false;
-            defines["SHADOWMEDIUMQUALITY" + index] = false;
+            _ResetLightSlotDefines(defines, index);
         }
     }
     defines["LIGHTCOUNT"] = lightIndex;
@@ -760,6 +946,7 @@ export function PrepareDefinesForIBL(
         defines.LODINREFLECTIONALPHA = reflectionTexture.lodLevelInAlpha;
         defines.LINEARSPECULARREFLECTION = reflectionTexture.linearSpecularLOD;
         defines.USEIRRADIANCEMAP = false;
+        defines.LODBASEDMICROSFURACE = scene.getEngine().getCaps().textureLOD;
 
         const engine = scene.getEngine();
         if (realTimeFiltering && realTimeFilteringQuality > 0) {
@@ -776,7 +963,7 @@ export function PrepareDefinesForIBL(
             defines.REALTIME_FILTERING = false;
         }
 
-        defines.INVERTCUBICMAP = reflectionTexture.coordinatesMode === Texture.INVCUBIC_MODE;
+        defines.INVERTCUBICMAP = reflectionTexture.coordinatesMode === Constants.TEXTURE_INVCUBIC_MODE;
         defines.REFLECTIONMAP_3D = reflectionTexture.isCube;
         defines.REFLECTIONMAP_OPPOSITEZ = defines.REFLECTIONMAP_3D && scene.useRightHandedSystem ? !reflectionTexture.invertZ : reflectionTexture.invertZ;
 
@@ -791,45 +978,47 @@ export function PrepareDefinesForIBL(
         defines.REFLECTIONMAP_MIRROREDEQUIRECTANGULAR_FIXED = false;
 
         switch (reflectionTexture.coordinatesMode) {
-            case Texture.EXPLICIT_MODE:
+            case Constants.TEXTURE_EXPLICIT_MODE:
                 defines.REFLECTIONMAP_EXPLICIT = true;
                 break;
-            case Texture.PLANAR_MODE:
+            case Constants.TEXTURE_PLANAR_MODE:
                 defines.REFLECTIONMAP_PLANAR = true;
                 break;
-            case Texture.PROJECTION_MODE:
+            case Constants.TEXTURE_PROJECTION_MODE:
                 defines.REFLECTIONMAP_PROJECTION = true;
                 break;
-            case Texture.SKYBOX_MODE:
+            case Constants.TEXTURE_SKYBOX_MODE:
                 defines.REFLECTIONMAP_SKYBOX = true;
                 break;
-            case Texture.SPHERICAL_MODE:
+            case Constants.TEXTURE_SPHERICAL_MODE:
                 defines.REFLECTIONMAP_SPHERICAL = true;
                 break;
-            case Texture.EQUIRECTANGULAR_MODE:
+            case Constants.TEXTURE_EQUIRECTANGULAR_MODE:
                 defines.REFLECTIONMAP_EQUIRECTANGULAR = true;
                 break;
-            case Texture.FIXED_EQUIRECTANGULAR_MODE:
+            case Constants.TEXTURE_FIXED_EQUIRECTANGULAR_MODE:
                 defines.REFLECTIONMAP_EQUIRECTANGULAR_FIXED = true;
                 break;
-            case Texture.FIXED_EQUIRECTANGULAR_MIRRORED_MODE:
+            case Constants.TEXTURE_FIXED_EQUIRECTANGULAR_MIRRORED_MODE:
                 defines.REFLECTIONMAP_MIRROREDEQUIRECTANGULAR_FIXED = true;
                 break;
-            case Texture.CUBIC_MODE:
-            case Texture.INVCUBIC_MODE:
+            case Constants.TEXTURE_CUBIC_MODE:
+            case Constants.TEXTURE_INVCUBIC_MODE:
             default:
                 defines.REFLECTIONMAP_CUBIC = true;
                 defines.USE_LOCAL_REFLECTIONMAP_CUBIC = (<any>reflectionTexture).boundingBoxSize ? true : false;
                 break;
         }
 
-        if (reflectionTexture.coordinatesMode !== Texture.SKYBOX_MODE) {
+        if (reflectionTexture.coordinatesMode !== Constants.TEXTURE_SKYBOX_MODE) {
             if (reflectionTexture.irradianceTexture) {
                 defines.USEIRRADIANCEMAP = true;
                 defines.USESPHERICALFROMREFLECTIONMAP = false;
                 defines.USESPHERICALINVERTEX = false;
                 if (reflectionTexture.irradianceTexture._dominantDirection) {
                     defines.USE_IRRADIANCE_DOMINANT_DIRECTION = true;
+                } else {
+                    defines.USE_IRRADIANCE_DOMINANT_DIRECTION = false;
                 }
             }
             // Assume using spherical polynomial if the reflection texture is a cube map
@@ -944,6 +1133,9 @@ export function PrepareDefinesForLight(
     defines["SHADOWCSMUSESHADOWMAXZ" + lightIndex] = false;
     defines["SHADOWCSMNOBLEND" + lightIndex] = false;
     defines["SHADOWCSM_RIGHTHANDED" + lightIndex] = false;
+    // set by PrepareDefinesForLights once it knows how many lights the effect has (PrepareDefinesForCascadesUniformBuffers):
+    // lights prepared one by one (node material light blocks) keep the effect uniforms
+    defines["SHADOWCSMUBO" + lightIndex] = false;
     defines["SHADOWPCF" + lightIndex] = false;
     defines["SHADOWPCSS" + lightIndex] = false;
     defines["SHADOWPOISSON" + lightIndex] = false;
@@ -1021,6 +1213,19 @@ export function PrepareDefinesForFrameBoundValues(
     }
 }
 
+// Sizing the bone-uniform budget reserves room for the rest of the vertex stage (base uniforms +
+// plugins + clip planes), mirroring GetGaussianSplattingMaxPartCount's reserve. Multiview duplicates
+// the per-eye view/projection, so it reserves more.
+const _BoneUniformBaseReserve = 40;
+const _BoneUniformMultiviewReserve = 64;
+// PrepareDefinesForBones is on the defines-evaluation hot path, so the budget diagnostic only
+// re-evaluates when its inputs change for a skeleton: the WeakMap stores the last-seen signature
+// (bone count + multiview bit) and the steady-state cost is one lookup plus an integer compare.
+const _BoneUniformBudgetCheckedSignature = new WeakMap<object, number>();
+// The diagnostic logs once PER SKELETON: its message varies by skeleton/bone-count/caps/multiview,
+// so Logger's per-message limit would not dedupe it. Weak collections let disposed skeletons be GC'd.
+const _BoneUniformBudgetWarnedSkeletons = new WeakSet<object>();
+
 /**
  * Prepares the defines for bones
  * @param mesh The mesh containing the geometry data we will draw
@@ -1038,10 +1243,45 @@ export function PrepareDefinesForBones(mesh: AbstractMesh, defines: any) {
             defines["BonesPerMesh"] = mesh.skeleton.bones.length + 1;
             defines["BONETEXTURE"] = materialSupportsBoneTexture ? false : undefined;
 
-            const prePassRenderer = mesh.getScene().prePassRenderer;
+            const scene = mesh.getScene();
+            const prePassRenderer = scene.prePassRenderer;
             if (prePassRenderer && prePassRenderer.enabled) {
                 const nonExcluded = prePassRenderer.excludedSkinnedMesh.indexOf(mesh) === -1;
                 defines["BONES_VELOCITY_ENABLED"] = nonExcluded;
+            }
+
+            // Bones stored as vertex uniforms cost one mat4 (4 vectors) each, drawn from the same
+            // maxVertexUniformVectors budget as the rest of the vertex stage. Some drivers fail SILENTLY
+            // when a program exceeds that budget — the skinned mesh just never renders, with no error or
+            // warning (see Babylon's "A Mysterious Case of Skinned Mesh Disappearances"). Multiview is the
+            // common trigger: it duplicates per-eye matrices and adds driver overhead, shrinking the
+            // practical budget below what the device reports.
+            //
+            // Hot-path note: everything below the signature gate runs only when the inputs change for
+            // this skeleton (bone count or MULTIVIEW — already set on the defines by
+            // PrepareDefinesForFrameBoundValues, which materials run before the attributes/bones
+            // prepare). Steady-state cost: one WeakMap lookup and an integer compare.
+            const isMultiview = defines["MULTIVIEW"] === true;
+            const signature = defines["BonesPerMesh"] * 2 + (isMultiview ? 1 : 0);
+            if (_BoneUniformBudgetCheckedSignature.get(mesh.skeleton) !== signature) {
+                _BoneUniformBudgetCheckedSignature.set(mesh.skeleton, signature);
+                const maxVertexUniformVectors = scene.getEngine().getCaps().maxVertexUniformVectors;
+                if (maxVertexUniformVectors && !_BoneUniformBudgetWarnedSkeletons.has(mesh.skeleton)) {
+                    const boneUniformVectors = defines["BonesPerMesh"] * 4;
+                    const reservedVertexUniforms = isMultiview ? _BoneUniformMultiviewReserve : _BoneUniformBaseReserve;
+                    const available = Math.max(maxVertexUniformVectors - reservedVertexUniforms, 0);
+                    // Overflow the budget outright, or — under multiview, where the practical budget is
+                    // smaller than reported — merely dominate it (bones alone are a third or more of nominal).
+                    if (boneUniformVectors > available || (isMultiview && boneUniformVectors * 3 > maxVertexUniformVectors)) {
+                        _BoneUniformBudgetWarnedSkeletons.add(mesh.skeleton);
+                        Logger.Warn(
+                            `Skeleton "${mesh.skeleton.name}": ${mesh.skeleton.bones.length} bones stored as vertex uniforms use ` +
+                                `${boneUniformVectors} of ~${available} usable uniform vectors${isMultiview ? " (multiview)" : ""} on a ` +
+                                `device reporting ${maxVertexUniformVectors}. This can exceed the GPU vertex-uniform limit and make the ` +
+                                `mesh silently fail to render. Set skeleton.useTextureToStoreBoneMatrices = true to store bone matrices in a texture.`
+                        );
+                    }
+                }
             }
         }
     } else {
@@ -1187,6 +1427,169 @@ export function PrepareDefinesForMultiview(scene: Scene, defines: any) {
 }
 
 /**
+ * Gets the view of each eye that a render target texture rendered for a camera rendering both eyes at once (multiview), one per layer.
+ * A texture sampled in screen space (a refraction background) must be sampled per eye from these layers in multiview: the texture holds
+ * the view of a single eye otherwise. The texture renders them when its owner asks it to (see RenderTargetTexture._renderEyeLayersInMultiview).
+ * @param texture the texture sampled in screen space
+ * @param multiview whether the material renders both eyes at once (the MULTIVIEW define)
+ * @returns the layers, or null if the texture is not a render target that rendered them the last time it rendered
+ */
+export function GetMultiviewEyeLayers(texture: Nullable<BaseTexture>, multiview: boolean): Nullable<ThinTexture> {
+    if (!multiview || !texture || !texture.isRenderTarget || texture.isCube) {
+        return null;
+    }
+    return (texture as RenderTargetTexture)._eyeLayersTexture ?? null;
+}
+
+// For each define, whether the effects were compiled with it
+const EffectDefineCaches = /*#__PURE__*/ new Map<string, WeakMap<Effect, boolean>>();
+
+/**
+ * @internal
+ * Tells whether an effect was compiled with a define. The defines of a material can already select the variant that replaces its
+ * effect while it still draws with the previous one (shader hot swapping), so what the material binds must follow the effect.
+ * @param effect the effect
+ * @param define the name of the define
+ * @returns whether the effect was compiled with the define
+ */
+export function EffectHasDefine(effect: Nullable<Effect>, define: string): boolean {
+    if (!effect) {
+        return false;
+    }
+    let cache = EffectDefineCaches.get(define);
+    if (!cache) {
+        cache = new WeakMap();
+        EffectDefineCaches.set(define, cache);
+    }
+    let hasDefine = cache.get(effect);
+    if (hasDefine === undefined) {
+        hasDefine = effect.defines.indexOf(`#define ${define}\n`) !== -1;
+        cache.set(effect, hasDefine);
+    }
+    return hasDefine;
+}
+
+// For each effect, its light slots and the defines they were read from: a shader fallback changes the defines of an effect
+const EffectLightSlotsCache = /*#__PURE__*/ new WeakMap<Effect, { defines: string; slots: number[] }>();
+
+/**
+ * @internal
+ * Lists the light slots an effect is compiled with (LIGHT0, LIGHT1...), in increasing order. While shader hot swapping keeps the
+ * previous effect of a material drawing, its light slots can differ from those of the defines prepared for its replacement. They
+ * aren't always contiguous either: the shader fallbacks of HandleFallbacksForShadows remove LIGHT1 before LIGHT2.
+ * @param effect the effect
+ * @returns the indices of the light slots of the effect
+ */
+export function _GetEffectLightSlots(effect: Effect): readonly number[] {
+    const defines = effect.defines;
+    let cached = EffectLightSlotsCache.get(effect);
+    if (!cached || cached.defines !== defines) {
+        const slots: number[] = [];
+        for (const match of defines.matchAll(/#define LIGHT(\d+)\n/g)) {
+            slots.push(Number(match[1]));
+        }
+        slots.sort((a, b) => a - b);
+        cached = { defines, slots };
+        EffectLightSlotsCache.set(effect, cached);
+    }
+    return cached.slots;
+}
+
+/**
+ * @internal
+ * A light slot whose light an effect samples resources of: the LTC textures of an area light (AREALIGHTn), or the batches of a
+ * clustered light container (CLUSTLIGHTn, with CLUSTLIGHT_BATCH).
+ */
+interface IEffectLightResourceSlot {
+    /** The index of the light slot */
+    slot: number;
+    /**
+     * The kind of resources the effect samples in the slot, which only a light of the same kind (see Light._getSlotResourceKind)
+     * binds: "area" for AREALIGHTn, "clustered" for CLUSTLIGHTn
+     */
+    kind: "area" | "clustered";
+}
+
+// For each effect, the light slots whose light it samples resources of, and the defines they were read from
+const EffectLightResourceSlotsCache = /*#__PURE__*/ new WeakMap<Effect, { defines: string; slots: IEffectLightResourceSlot[] }>();
+
+/**
+ * @internal
+ * Lists the light slots whose light an effect samples resources of (see IEffectLightResourceSlot), in increasing order. While shader
+ * hot swapping keeps a previous effect drawing, or after a light is assigned to a node material block without building again, the
+ * lights bound in those slots can differ from the ones the effect was built for, or be missing.
+ * @param effect the effect
+ * @returns the light slots, empty if the effect samples no light resources
+ */
+export function _GetEffectLightResourceSlots(effect: Effect): readonly IEffectLightResourceSlot[] {
+    const defines = effect.defines;
+    let cached = EffectLightResourceSlotsCache.get(effect);
+    if (!cached || cached.defines !== defines) {
+        const slots: IEffectLightResourceSlot[] = [];
+        const hasBatches = /#define CLUSTLIGHT_BATCH [1-9]/.test(defines);
+        for (const slot of _GetEffectLightSlots(effect)) {
+            if (defines.indexOf(`#define AREALIGHT${slot}\n`) !== -1) {
+                slots.push({ slot, kind: "area" });
+            } else if (hasBatches && defines.indexOf(`#define CLUSTLIGHT${slot}\n`) !== -1) {
+                slots.push({ slot, kind: "clustered" });
+            }
+        }
+        cached = { defines, slots };
+        EffectLightResourceSlotsCache.set(effect, cached);
+    }
+    return cached.slots;
+}
+
+/**
+ * @internal
+ * Checks whether a light bound in a light slot whose light an effect samples resources of is ready for it: only a ready light of
+ * the kind the slot was built for binds them, whatever its type.
+ * @param light the light bound in the slot, if any
+ * @param resourceSlot the light slot
+ * @returns true if the light is ready for the slot
+ */
+export function _IsLightReadyForEffectResourceSlot(light: Nullable<Light> | undefined, resourceSlot: IEffectLightResourceSlot): boolean {
+    return !!light && light._getSlotResourceKind() === resourceSlot.kind && light._isReady();
+}
+
+/**
+ * @internal
+ * Checks whether an effect can draw with the lights bound in its light slots, as far as their resources go. In a slot the effect was
+ * built for an area light (AREALIGHTn), it samples the LTC textures, and in a slot built for a clustered light container
+ * (CLUSTLIGHTn) with batches, the batches (see _IsLightReadyForEffectResourceSlot).
+ * @param effect the effect, which may have been built for other lights while shader hot swapping keeps it drawing
+ * @param lights the lights bound in the light slots, by slot, such as the light sources of a mesh
+ * @param samplesAreaLights whether the shader of the effect samples the LTC textures of area lights
+ * @param samplesClusteredLights whether the shader of the effect samples the batches of clustered light containers
+ * @returns true if the lights in the light slots of the effect are ready for it
+ */
+export function _AreLightsReadyForEffect(effect: Effect, lights: ArrayLike<Nullable<Light> | undefined>, samplesAreaLights = true, samplesClusteredLights = true): boolean {
+    const resourceSlots = _GetEffectLightResourceSlots(effect);
+    for (let index = 0; index < resourceSlots.length; index++) {
+        const resourceSlot = resourceSlots[index];
+        if (!(resourceSlot.kind === "clustered" ? samplesClusteredLights : samplesAreaLights)) {
+            continue;
+        }
+        const light = resourceSlot.slot < lights.length ? lights[resourceSlot.slot] : null;
+        if (!_IsLightReadyForEffectResourceSlot(light, resourceSlot)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @internal
+ * Tells whether eye layers (see GetMultiviewEyeLayers) are sampled in high precision: those of a full float capture are, to keep its
+ * range. A half float or 8-bit capture is exact in medium precision, which costs less on the GPUs of mobile headsets.
+ * @param eyeLayers the eye layers
+ * @returns whether to sample them in high precision
+ */
+export function EyeLayersNeedHighPrecision(eyeLayers: Nullable<ThinTexture>): boolean {
+    return eyeLayers?.getInternalTexture()?.type === Constants.TEXTURETYPE_FLOAT;
+}
+
+/**
  * Prepares the defines related to order independant transparency
  * @param scene The scene we are intending to draw
  * @param defines The defines to update
@@ -1245,9 +1648,9 @@ export function PrepareDefinesForPrePass(scene: Scene, defines: any, canRenderTo
             index: "PREPASS_REFLECTIVITY_INDEX",
         },
         {
-            type: Constants.PREPASS_IRRADIANCE_TEXTURE_TYPE,
-            define: "PREPASS_IRRADIANCE",
-            index: "PREPASS_IRRADIANCE_INDEX",
+            type: Constants.PREPASS_IRRADIANCE_LEGACY_TEXTURE_TYPE,
+            define: "PREPASS_IRRADIANCE_LEGACY",
+            index: "PREPASS_IRRADIANCE_LEGACY_INDEX",
         },
         {
             type: Constants.PREPASS_ALBEDO_SQRT_TEXTURE_TYPE,
@@ -1273,6 +1676,11 @@ export function PrepareDefinesForPrePass(scene: Scene, defines: any, canRenderTo
             type: Constants.PREPASS_WORLD_NORMAL_TEXTURE_TYPE,
             define: "PREPASS_WORLD_NORMAL",
             index: "PREPASS_WORLD_NORMAL_INDEX",
+        },
+        {
+            type: Constants.PREPASS_IRRADIANCE_TEXTURE_TYPE,
+            define: "PREPASS_IRRADIANCE",
+            index: "PREPASS_IRRADIANCE_INDEX",
         },
     ];
 
@@ -1341,6 +1749,8 @@ export function PrepareDefinesForCamera(scene: Scene, defines: any): boolean {
  * @param iesLightTexture defines if IES texture must be used
  * @param clusteredLightTextures defines if the clustered light textures must be used
  * @param rectAreaLightTexture defines if rect area light is using a emission texture.
+ * @param clusteredLightStorageBuffer defines if the clustered light tile mask uses a storage buffer instead of a texture
+ * @param cascadesUniformBuffer defines if the shader reads the cascades of a CascadedShadowGenerator from its uniform buffer (SHADOWCSMUBO define)
  */
 export function PrepareUniformsAndSamplersForLight(
     lightIndex: number,
@@ -1351,10 +1761,16 @@ export function PrepareUniformsAndSamplersForLight(
     updateOnlyBuffersList = false,
     iesLightTexture = false,
     clusteredLightTextures = false,
-    rectAreaLightTexture = false
+    rectAreaLightTexture = false,
+    clusteredLightStorageBuffer = false,
+    cascadesUniformBuffer = false
 ) {
     if (uniformBuffersList) {
         uniformBuffersList.push("Light" + lightIndex);
+        if (cascadesUniformBuffer) {
+            // the cascades of a CascadedShadowGenerator, read from its own buffer by WGSL shaders (SHADOWCSMUBO{X})
+            uniformBuffersList.push("cascades" + lightIndex);
+        }
     }
 
     if (updateOnlyBuffersList) {
@@ -1401,7 +1817,9 @@ export function PrepareUniformsAndSamplersForLight(
     }
     if (clusteredLightTextures) {
         samplersList.push("lightDataTexture" + lightIndex);
-        samplersList.push("tileMaskTexture" + lightIndex);
+        if (!clusteredLightStorageBuffer) {
+            samplersList.push("tileMaskTexture" + lightIndex);
+        }
     }
 }
 
@@ -1460,6 +1878,7 @@ export function PrepareUniformsAndSamplersForIBL(uniformsList: string[], sampler
 export function PrepareUniformsAndSamplersList(uniformsListOrOptions: string[] | IEffectCreationOptions, samplersList?: string[], defines?: any, maxSimultaneousLights = 4): void {
     let uniformsList: string[];
     let uniformBuffersList: string[] | undefined;
+    let shaderLanguage: Nullable<ShaderLanguage> = null;
 
     if ((<IEffectCreationOptions>uniformsListOrOptions).uniformsNames) {
         const options = <IEffectCreationOptions>uniformsListOrOptions;
@@ -1468,6 +1887,7 @@ export function PrepareUniformsAndSamplersList(uniformsListOrOptions: string[] |
         samplersList = options.samplers;
         defines = options.defines;
         maxSimultaneousLights = options.maxSimultaneousLights || 0;
+        shaderLanguage = options.shaderLanguage ?? null;
     } else {
         uniformsList = <string[]>uniformsListOrOptions;
         if (!samplersList) {
@@ -1488,7 +1908,9 @@ export function PrepareUniformsAndSamplersList(uniformsListOrOptions: string[] |
             false,
             defines["IESLIGHTTEXTURE" + lightIndex],
             defines["CLUSTLIGHT" + lightIndex],
-            defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex]
+            defines["RECTAREALIGHTEMISSIONTEXTURE" + lightIndex],
+            shaderLanguage === ShaderLanguage.WGSL,
+            !!defines["SHADOWCSMUBO" + lightIndex]
         );
     }
 

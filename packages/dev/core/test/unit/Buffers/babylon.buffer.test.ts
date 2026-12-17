@@ -1,4 +1,4 @@
-import { GetTypedArrayData, VertexBuffer } from "core/Buffers";
+import { Buffer, GetTypedArrayData, VertexBuffer } from "core/Buffers";
 import { Constants, Engine, NullEngine } from "core/Engines";
 import { CreateBoxVertexData, VertexData } from "core/Meshes";
 
@@ -270,6 +270,72 @@ describe("VertexBuffer", () => {
             const result = GetTypedArrayData(vb.data, vb.size, vb.type, vb.byteOffset, vb.byteStride, vb.totalVertices);
             const expected = new Uint8Array([102, 153, 204]);
             expect(result).toStrictEqual(expected);
+        });
+        it("de-interleaves half-float data preserving exact bits", () => {
+            const source = new Uint16Array([10, 20, 30, 999, 40, 50, 60, 888]);
+            const vb = {
+                data: source,
+                size: 3,
+                type: Constants.HALF_FLOAT,
+                byteOffset: 0,
+                byteStride: 8,
+                totalVertices: 2,
+            };
+
+            const result = GetTypedArrayData(vb.data, vb.size, vb.type, vb.byteOffset, vb.byteStride, vb.totalVertices);
+
+            expect(result.constructor).toBe(source.constructor);
+            expect(result).toStrictEqual(new Uint16Array([10, 20, 30, 40, 50, 60]));
+            expect(result.buffer !== source.buffer).toBeTruthy();
+        });
+        it("returns a view for tightly packed half-float data", () => {
+            const source = new Uint16Array([10, 20, 30, 40, 50, 60]);
+
+            const result = GetTypedArrayData(source, 3, Constants.HALF_FLOAT, 0, 6, 2);
+
+            expect(result.constructor).toBe(source.constructor);
+            expect(result).toStrictEqual(source);
+            expect(result.buffer === source.buffer).toBeTruthy();
+        });
+    });
+});
+
+describe("Buffer", () => {
+    describe("updateDirectly", () => {
+        let engine: Engine;
+
+        beforeEach(function () {
+            engine = new NullEngine();
+        });
+
+        it("should not upload anything when vertexCount is 0", () => {
+            const data = new Float32Array(16 * 4);
+            const buffer = new Buffer(engine, data, true, 4);
+            const spy = vi.spyOn(engine, "updateDynamicVertexBuffer");
+
+            buffer.updateDirectly(data, 0, 0);
+
+            expect(spy).not.toHaveBeenCalled();
+        });
+
+        it("should upload only the given vertex count", () => {
+            const data = new Float32Array(16 * 4);
+            const buffer = new Buffer(engine, data, true, 4);
+            const spy = vi.spyOn(engine, "updateDynamicVertexBuffer");
+
+            buffer.updateDirectly(data, 0, 3);
+
+            expect(spy).toHaveBeenCalledWith(expect.anything(), data, 0, 3 * 4 * Float32Array.BYTES_PER_ELEMENT);
+        });
+
+        it("should upload the whole data when vertexCount is not given", () => {
+            const data = new Float32Array(16 * 4);
+            const buffer = new Buffer(engine, data, true, 4);
+            const spy = vi.spyOn(engine, "updateDynamicVertexBuffer");
+
+            buffer.updateDirectly(data, 0);
+
+            expect(spy).toHaveBeenCalledWith(expect.anything(), data, 0, undefined);
         });
     });
 });

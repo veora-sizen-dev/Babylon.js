@@ -1,8 +1,9 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import { ErrorCodes, RuntimeError } from "core/Misc/error";
+import { Logger } from "core/Misc/logger";
 import { Constants } from "../constants";
-import type { INative } from "./nativeInterfaces";
-import { VertexBuffer } from "core/Buffers/buffer";
+import { type INative } from "./nativeInterfaces";
+import { VertexBuffer } from "core/Buffers/buffer.pure";
 
 declare const _native: INative;
 
@@ -33,12 +34,79 @@ export function getNativeTextureFormat(format: number, type: number): number {
             return _native.Engine.TEXTURE_FORMAT_BC1;
         case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_4x4:
             return _native.Engine.TEXTURE_FORMAT_ASTC4x4;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_5x4:
+            return _native.Engine.TEXTURE_FORMAT_ASTC5x4;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_5x5:
+            return _native.Engine.TEXTURE_FORMAT_ASTC5x5;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_6x5:
+            return _native.Engine.TEXTURE_FORMAT_ASTC6x5;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_6x6:
+            return _native.Engine.TEXTURE_FORMAT_ASTC6x6;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_8x5:
+            return _native.Engine.TEXTURE_FORMAT_ASTC8x5;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_8x6:
+            return _native.Engine.TEXTURE_FORMAT_ASTC8x6;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_8x8:
+            return _native.Engine.TEXTURE_FORMAT_ASTC8x8;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_10x5:
+            return _native.Engine.TEXTURE_FORMAT_ASTC10x5;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_10x6:
+            return _native.Engine.TEXTURE_FORMAT_ASTC10x6;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_10x8:
+            return _native.Engine.TEXTURE_FORMAT_ASTC10x8;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_10x10:
+            return _native.Engine.TEXTURE_FORMAT_ASTC10x10;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_12x10:
+            return _native.Engine.TEXTURE_FORMAT_ASTC12x10;
+        case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_ASTC_12x12:
+            return _native.Engine.TEXTURE_FORMAT_ASTC12x12;
         case Constants.TEXTUREFORMAT_COMPRESSED_RGB_ETC1_WEBGL:
             return _native.Engine.TEXTURE_FORMAT_ETC1;
         case Constants.TEXTUREFORMAT_COMPRESSED_RGB8_ETC2:
             return _native.Engine.TEXTURE_FORMAT_ETC2;
         case Constants.TEXTUREFORMAT_COMPRESSED_RGBA8_ETC2_EAC:
             return _native.Engine.TEXTURE_FORMAT_ETC2A;
+
+        case Constants.TEXTUREFORMAT_R16_UNORM:
+            if (type === Constants.TEXTURETYPE_UNSIGNED_SHORT) {
+                return _native.Engine.TEXTURE_FORMAT_R16;
+            }
+            break;
+        case Constants.TEXTUREFORMAT_RG16_UNORM:
+            if (type === Constants.TEXTURETYPE_UNSIGNED_SHORT) {
+                return _native.Engine.TEXTURE_FORMAT_RG16;
+            }
+            break;
+        case Constants.TEXTUREFORMAT_RGB16_UNORM:
+            if (type === Constants.TEXTURETYPE_UNSIGNED_SHORT) {
+                return _native.Engine.TEXTURE_FORMAT_RGBA16;
+            }
+            break;
+        case Constants.TEXTUREFORMAT_RGBA16_UNORM:
+            if (type === Constants.TEXTURETYPE_UNSIGNED_SHORT) {
+                return _native.Engine.TEXTURE_FORMAT_RGBA16;
+            }
+            break;
+        case Constants.TEXTUREFORMAT_R16_SNORM:
+            if (type === Constants.TEXTURETYPE_SHORT) {
+                return _native.Engine.TEXTURE_FORMAT_R16S;
+            }
+            break;
+        case Constants.TEXTUREFORMAT_RG16_SNORM:
+            if (type === Constants.TEXTURETYPE_SHORT) {
+                return _native.Engine.TEXTURE_FORMAT_RG16S;
+            }
+            break;
+        case Constants.TEXTUREFORMAT_RGB16_SNORM:
+            if (type === Constants.TEXTURETYPE_SHORT) {
+                return _native.Engine.TEXTURE_FORMAT_RGBA16S;
+            }
+            break;
+        case Constants.TEXTUREFORMAT_RGBA16_SNORM:
+            if (type === Constants.TEXTURETYPE_SHORT) {
+                return _native.Engine.TEXTURE_FORMAT_RGBA16S;
+            }
+            break;
 
         case Constants.TEXTUREFORMAT_RGB: {
             switch (type) {
@@ -50,6 +118,24 @@ export function getNativeTextureFormat(format: number, type: number): number {
                     return _native.Engine.TEXTURE_FORMAT_RGB8I;
                 case Constants.TEXTURETYPE_UNSIGNED_INTEGER:
                     return _native.Engine.TEXTURE_FORMAT_RGB8U;
+                // Like ANGLE on D3D, RGB float formats are stored as RGBA; Native widens uploads.
+                case Constants.TEXTURETYPE_FLOAT:
+                    return _native.Engine.TEXTURE_FORMAT_RGBA32F;
+                case Constants.TEXTURETYPE_HALF_FLOAT:
+                    return _native.Engine.TEXTURE_FORMAT_RGBA16F;
+                // Basis fallback path (LoadTextureFromTranscodeResult) uploads RGB565.
+                // WebGL RGB565 packs R in the high bits; on D3D/bgfx that layout
+                // matches B5G6R5 (R5G6B5 swaps R/B → yellow becomes cyan).
+                case Constants.TEXTURETYPE_UNSIGNED_SHORT_5_6_5:
+                    return _native.Engine.TEXTURE_FORMAT_B5G6R5;
+            }
+            break;
+        }
+
+        case Constants.TEXTUREFORMAT_RED_INTEGER: {
+            switch (type) {
+                case Constants.TEXTURETYPE_UNSIGNED_BYTE:
+                    return _native.Engine.TEXTURE_FORMAT_R8U;
             }
             break;
         }
@@ -177,7 +263,12 @@ export function getNativeAddressMode(wrapMode: number): number {
         case Constants.TEXTURE_MIRROR_ADDRESSMODE:
             return _native.Engine.ADDRESS_MODE_MIRROR;
         default:
-            throw new Error("Unexpected wrap mode: " + wrapMode + ".");
+            // Match the WebGL engine, whose _getTextureWrapMode defaults any unrecognized value to REPEAT
+            // (it never throws). Babylon sometimes leaves a non-numeric wrap value on a texture's third
+            // (wrapR/W) axis, which WebGL only reads for 3D/2D-array textures and otherwise ignores; Native
+            // reads all three axes, so throwing here would crash render paths (e.g. prepass/geometry buffer)
+            // that WebGL renders fine. Default to WRAP for parity instead.
+            return _native.Engine.ADDRESS_MODE_WRAP;
     }
 }
 
@@ -273,8 +364,25 @@ export function getNativeStencilDepthPass(opPass: number): number {
     }
 }
 
+const _warnedUnsupportedAlphaModes = new Set<number>();
+
+// Some alpha modes were introduced alongside newer Babylon Native features. When running against an older
+// native binary the corresponding _native.Engine constant is undefined; warn once and use a supported fallback.
+function _getFallbackAlphaMode(mode: number, unsupportedName: string, fallback = _native.Engine.ALPHA_ONEONE, fallbackName = "ALPHA_ONEONE"): number {
+    if (!_warnedUnsupportedAlphaModes.has(mode)) {
+        _warnedUnsupportedAlphaModes.add(mode);
+        Logger.Warn(`Alpha mode ${unsupportedName} is not supported by this version of Babylon Native; falling back to ${fallbackName}.`);
+    }
+    return fallback;
+}
+
 export function getNativeAlphaMode(mode: number): number {
     switch (mode) {
+        // AbstractEngine initializes/resets _alphaMode to -1 as an "unset" sentinel (see
+        // abstractEngine.pure.ts). WebGL/WebGPU tolerate restoring that sentinel via setAlphaMode(-1)
+        // (e.g. OutlineRenderer._afterRenderingMesh saving/restoring getAlphaMode()); treat it as
+        // ALPHA_DISABLE here so the native path doesn't throw on the transient reset value.
+        case -1:
         case Constants.ALPHA_DISABLE:
             return _native.Engine.ALPHA_DISABLE;
         case Constants.ALPHA_ADD:
@@ -289,6 +397,13 @@ export function getNativeAlphaMode(mode: number): number {
             return _native.Engine.ALPHA_MAXIMIZED;
         case Constants.ALPHA_ONEONE:
             return _native.Engine.ALPHA_ONEONE;
+        // MIN/MAX use ONE/ONE factors; ThinNativeEngine.setAlphaMode sets the matching blend equation.
+        case Constants.ALPHA_ONEONE_ONEONE:
+        case Constants.ALPHA_MIN:
+        case Constants.ALPHA_MAX:
+            return _native.Engine.ALPHA_ONEONE_ONEONE ?? _getFallbackAlphaMode(mode, "ALPHA_ONEONE_ONEONE");
+        case Constants.ALPHA_LAYER_ACCUMULATE:
+            return _native.Engine.ALPHA_LAYER_ACCUMULATE ?? _getFallbackAlphaMode(mode, "ALPHA_LAYER_ACCUMULATE");
         case Constants.ALPHA_PREMULTIPLIED:
             return _native.Engine.ALPHA_PREMULTIPLIED;
         case Constants.ALPHA_PREMULTIPLIED_PORTERDUFF:
@@ -297,6 +412,8 @@ export function getNativeAlphaMode(mode: number): number {
             return _native.Engine.ALPHA_INTERPOLATE;
         case Constants.ALPHA_SCREENMODE:
             return _native.Engine.ALPHA_SCREENMODE;
+        case Constants.ALPHA_REPLACE_COLOR:
+            return _native.Engine.ALPHA_REPLACE_COLOR ?? _getFallbackAlphaMode(mode, "ALPHA_REPLACE_COLOR", _native.Engine.ALPHA_COMBINE, "ALPHA_COMBINE");
         default:
             throw new Error(`Unsupported alpha mode: ${mode}.`);
     }
@@ -314,6 +431,9 @@ export function getNativeAttribType(type: number): number {
             return _native.Engine.ATTRIB_TYPE_UINT16;
         case VertexBuffer.FLOAT:
             return _native.Engine.ATTRIB_TYPE_FLOAT;
+        // HALF_FLOAT (as well as INT and UNSIGNED_INT) has no equivalent in the native bindings, which only
+        // expose ATTRIB_TYPE_INT8/UINT8/INT16/UINT16/FLOAT. Those vertex attribute types are therefore
+        // WebGL/WebGPU only and intentionally fall through to the throw below on the Babylon Native engine.
         default:
             throw new Error(`Unsupported attribute type: ${type}.`);
     }

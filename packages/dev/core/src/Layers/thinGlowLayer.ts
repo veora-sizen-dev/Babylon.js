@@ -1,20 +1,19 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
-import type { Scene } from "../scene";
-import { Vector2 } from "../Maths/math.vector";
-import { VertexBuffer } from "../Buffers/buffer";
-import type { SubMesh } from "../Meshes/subMesh";
-import type { AbstractMesh } from "../Meshes/abstractMesh";
-import type { Mesh } from "../Meshes/mesh";
-import type { Texture } from "../Materials/Textures/texture";
-import type { Effect } from "../Materials/effect";
+import { type Scene } from "../scene";
+import { Vector2 } from "../Maths/math.vector.pure";
+import { VertexBuffer } from "../Buffers/buffer.pure";
+import { type SubMesh } from "../Meshes/subMesh";
+import { type AbstractMesh } from "../Meshes/abstractMesh";
+import { type Mesh } from "../Meshes/mesh";
+import { type Texture } from "../Materials/Textures/texture";
+import { type Effect } from "../Materials/effect";
 import { Material } from "../Materials/material";
-import { ThinEffectLayer } from "./thinEffectLayer";
+import { ThinEffectLayer, type IThinEffectLayerOptions } from "./thinEffectLayer";
 import { Constants } from "../Engines/constants";
-import { Color4 } from "../Maths/math.color";
-import type { PBRMaterial } from "../Materials/PBR/pbrMaterial";
+import { Color4 } from "../Maths/math.color.pure";
+import { type PBRMaterial } from "../Materials/PBR/pbrMaterial";
 
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
-import type { IThinEffectLayerOptions } from "./thinEffectLayer";
 import { ThinBlurPostProcess } from "core/PostProcesses/thinBlurPostProcess";
 
 /**
@@ -126,6 +125,8 @@ export class ThinGlowLayer extends ThinEffectLayer {
 
     /** @internal */
     public _renderPassId = 0;
+    /** @internal */
+    public _multiviewTexturesAvailable = false;
 
     /**
      * Instantiates a new glow Layer and references it to the scene.
@@ -196,6 +197,41 @@ export class ThinGlowLayer extends ThinEffectLayer {
         return super._internalShouldRender();
     }
 
+    protected override _supportsMultiviewCompose(): boolean {
+        return true;
+    }
+
+    protected override _areMultiviewTexturesReady(): boolean {
+        return this._multiviewTexturesAvailable;
+    }
+
+    /** @internal */
+    public override _createMultiviewMergeEffect(): Effect {
+        let defines = "#define EMISSIVE\n#define MULTIVIEW\n";
+        if (this._options.ldrMerge) {
+            defines += "#define LDR\n";
+        }
+
+        return this._engine.createEffect(
+            "glowMapMerge",
+            [VertexBuffer.PositionKind],
+            ["offset"],
+            ["textureSampler", "textureSampler2", "textureSamplerR", "textureSampler2R"],
+            defines,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            this.shaderLanguage,
+            this._shadersLoaded
+                ? undefined
+                : async () => {
+                      await this._importShadersAsync();
+                      this._shadersLoaded = true;
+                  }
+        );
+    }
+
     public override _createMergeEffect(): Effect {
         let defines = "#define EMISSIVE \n";
         if (this._options.ldrMerge) {
@@ -224,6 +260,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
     }
 
     public override _createTextureAndPostProcesses(): void {
+        const previousPostProcesses = this._postProcesses;
         const effectiveKernel = this._getEffectiveBlurKernelSize();
         this._horizontalBlurPostprocess1 = new ThinBlurPostProcess("GlowLayerHBP1", this._scene.getEngine(), new Vector2(1.0, 0), effectiveKernel);
         this._verticalBlurPostprocess1 = new ThinBlurPostProcess("GlowLayerVBP1", this._scene.getEngine(), new Vector2(0, 1.0), effectiveKernel);
@@ -232,6 +269,11 @@ export class ThinGlowLayer extends ThinEffectLayer {
         this._verticalBlurPostprocess2 = new ThinBlurPostProcess("GlowLayerVBP2", this._scene.getEngine(), new Vector2(0, 1.0), effectiveKernel);
 
         this._postProcesses = [this._horizontalBlurPostprocess1, this._verticalBlurPostprocess1, this._horizontalBlurPostprocess2, this._verticalBlurPostprocess2];
+
+        // Dispose the previous wrappers (rebuilt by EffectLayer on size change) only after creating the new ones, so their compiled effects are reused
+        for (const postProcess of previousPostProcesses) {
+            postProcess.dispose();
+        }
     }
 
     private _getEffectiveBlurKernelSize() {

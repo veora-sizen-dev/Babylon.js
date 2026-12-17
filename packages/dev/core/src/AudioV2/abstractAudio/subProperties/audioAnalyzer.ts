@@ -1,8 +1,7 @@
 import { Logger } from "../../../Misc/logger";
-import type { Nullable } from "../../../types";
-import type { AudioAnalyzerFFTSizeType } from "../../abstractAudio/subProperties/abstractAudioAnalyzer";
-import { _AudioAnalyzerDefaults, AbstractAudioAnalyzer } from "../../abstractAudio/subProperties/abstractAudioAnalyzer";
-import type { _AbstractAudioSubGraph } from "../subNodes/abstractAudioSubGraph";
+import { type Nullable } from "../../../types";
+import { type AudioAnalyzerFFTSizeType, _AudioAnalyzerDefaults, AbstractAudioAnalyzer } from "../../abstractAudio/subProperties/abstractAudioAnalyzer";
+import { type _AbstractAudioSubGraph } from "../subNodes/abstractAudioSubGraph";
 import { _GetAudioAnalyzerSubNode, _SetAudioAnalyzerProperty } from "../subNodes/audioAnalyzerSubNode";
 import { AudioSubNode } from "../subNodes/audioSubNode";
 
@@ -115,6 +114,18 @@ export class _AudioAnalyzer extends AbstractAudioAnalyzer {
     }
 
     /** @internal */
+    public override getByteTimeDomainData(): Uint8Array {
+        const subNode = _GetAudioAnalyzerSubNode(this._subGraph);
+        if (!subNode) {
+            Logger.Warn("AudioAnalyzer not enabled");
+            // eslint-disable-next-line @typescript-eslint/no-floating-promises
+            this.enableAsync();
+            return super.getByteTimeDomainData();
+        }
+        return subNode.getByteTimeDomainData();
+    }
+
+    /** @internal */
     public getFloatFrequencyData(): Float32Array {
         const subNode = _GetAudioAnalyzerSubNode(this._subGraph);
         if (!subNode) {
@@ -124,5 +135,17 @@ export class _AudioAnalyzer extends AbstractAudioAnalyzer {
             return _GetEmptyFloatFrequencyData();
         }
         return subNode.getFloatFrequencyData();
+    }
+
+    /** @internal */
+    public override getFloatTimeDomainData(): Float32Array {
+        const subNode = _GetAudioAnalyzerSubNode(this._subGraph);
+        if (!subNode) {
+            Logger.Warn("AudioAnalyzer not enabled");
+            // eslint-disable-next-line @typescript-eslint/no-floating-promises
+            this.enableAsync();
+            return super.getFloatTimeDomainData();
+        }
+        return subNode.getFloatTimeDomainData();
     }
 }

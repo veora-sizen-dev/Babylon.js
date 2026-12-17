@@ -1,5 +1,5 @@
 import { PrepareUniformsForColorCurves } from "./colorCurves.functions";
-import type { IImageProcessingConfigurationDefines } from "./imageProcessingConfiguration.defines";
+import { type IImageProcessingConfigurationDefines } from "./imageProcessingConfiguration.defines";
 
 /**
  * Prepare the list of uniforms associated with the Image Processing effects.
@@ -7,6 +7,9 @@ import type { IImageProcessingConfigurationDefines } from "./imageProcessingConf
  * @param defines the list of defines currently in use
  */
 export function PrepareUniformsForImageProcessing(uniforms: string[], defines: IImageProcessingConfigurationDefines): void {
+    if (defines.WHITEBALANCE) {
+        uniforms.push("whiteBalanceMatrix");
+    }
     if (defines.EXPOSURE) {
         uniforms.push("exposureLinear");
     }

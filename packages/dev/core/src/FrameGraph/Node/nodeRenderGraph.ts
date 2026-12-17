@@ -1,36 +1,36 @@
-import type {
-    Observer,
-    Nullable,
-    NodeRenderGraphBlock,
-    NodeRenderGraphTeleportOutBlock,
-    NodeRenderGraphTeleportInBlock,
-    AbstractEngine,
-    INodeRenderGraphCreateOptions,
-    INodeRenderGraphEditorOptions,
-    Scene,
-    WritableObject,
-    IShadowLight,
-    INodeRenderGraphCustomBlockDescription,
-    Immutable,
-    Camera,
+import {
+    type Observer,
+    type Nullable,
+    type NodeRenderGraphBlock,
+    type NodeRenderGraphTeleportOutBlock,
+    type NodeRenderGraphTeleportInBlock,
+    type AbstractEngine,
+    type INodeRenderGraphCreateOptions,
+    type INodeRenderGraphEditorOptions,
+    type Scene,
+    type WritableObject,
+    type IShadowLight,
+    type INodeRenderGraphCustomBlockDescription,
+    type Immutable,
+    type Camera,
 } from "core/index";
 import { Observable } from "../../Misc/observable";
-import { NodeRenderGraphOutputBlock } from "./Blocks/outputBlock";
+import { NodeRenderGraphOutputBlock } from "./Blocks/outputBlock.pure";
 import { FrameGraph } from "../frameGraph";
 import { GetClass } from "../../Misc/typeStore";
 import { serialize } from "../../Misc/decorators";
 import { SerializationHelper } from "../../Misc/decorators.serialization";
 import { Constants } from "../../Engines/constants";
 import { WebRequest } from "../../Misc/webRequest";
-import { NodeRenderGraphInputBlock } from "./Blocks/inputBlock";
-import { Tools } from "../../Misc/tools";
-import { Engine } from "../../Engines/engine";
+import { NodeRenderGraphInputBlock } from "./Blocks/inputBlock.pure";
+import { Tools } from "../../Misc/tools.pure";
+import { Engine } from "../../Engines/engine.pure";
 import { NodeRenderGraphBlockConnectionPointTypes } from "./Types/nodeRenderGraphTypes";
-import { NodeRenderGraphClearBlock } from "./Blocks/Textures/clearBlock";
+import { NodeRenderGraphClearBlock } from "./Blocks/Textures/clearBlock.pure";
 import { NodeRenderGraphBaseObjectRendererBlock } from "./Blocks/Rendering/baseObjectRendererBlock";
-import { NodeRenderGraphObjectRendererBlock } from "./Blocks/Rendering/objectRendererBlock";
+import { NodeRenderGraphObjectRendererBlock } from "./Blocks/Rendering/objectRendererBlock.pure";
 import { NodeRenderGraphBuildState } from "./nodeRenderGraphBuildState";
-import { NodeRenderGraphCullObjectsBlock } from "./Blocks/cullObjectsBlock";
+import { NodeRenderGraphCullObjectsBlock } from "./Blocks/cullObjectsBlock.pure";
 
 // declare NODERENDERGRAPHEDITOR namespace for compilation issue
 declare let NODERENDERGRAPHEDITOR: any;
@@ -45,7 +45,7 @@ export class NodeRenderGraph {
     private _buildId: number = NodeRenderGraph._BuildIdGenerator++;
 
     /** Define the Url to load node editor script */
-    public static EditorURL = `${Tools._DefaultCdnUrl}/v${Engine.Version}/NodeRenderGraph/babylon.nodeRenderGraph.js`;
+    public static EditorURL = `${Tools._DefaultCdnUrl}/v${Engine.Version}/nodeRenderGraphEditor/babylon.nodeRenderGraphEditor.js`;
 
     /** Define the Url to load snippets */
     public static SnippetUrl = Constants.SnippetUrl;
@@ -57,9 +57,17 @@ export class NodeRenderGraph {
 
     /** @returns the inspector from bundle or global */
     private _getGlobalNodeRenderGraphEditor(): any {
-        // UMD Global name detection from Webpack Bundle UMD Name.
+        // UMD global name detection from bundle metadata.
+        // Note: rollup-built UMD bundles do not expose the editor class
+        // directly on the namespace - it lives on `.default.NodeRenderGraphEditor` -
+        // so we unwrap that case before falling back to the BABYLON global.
         if (typeof NODERENDERGRAPHEDITOR !== "undefined") {
-            return NODERENDERGRAPHEDITOR;
+            if ((NODERENDERGRAPHEDITOR as any).NodeRenderGraphEditor) {
+                return NODERENDERGRAPHEDITOR;
+            }
+            if ((NODERENDERGRAPHEDITOR as any).default?.NodeRenderGraphEditor) {
+                return (NODERENDERGRAPHEDITOR as any).default;
+            }
         }
 
         // In case of module let's check the global emitted from the editor entry point.
@@ -413,7 +421,7 @@ export class NodeRenderGraph {
 
                 input.value = camera;
             } else if (input.isObjectList()) {
-                input.value = { meshes: this._scene.meshes, particleSystems: this._scene.particleSystems };
+                input.value = { meshes: this._scene.meshes, particleSystems: this._scene.particleSystems, spriteManagers: this._scene.spriteManagers };
             } else if (input.isShadowLight()) {
                 if (lightIndex < shadowLights.length) {
                     input.value = shadowLights[lightIndex++];

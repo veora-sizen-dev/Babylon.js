@@ -1,24 +1,26 @@
-import type { Nullable, IndicesArray, FloatArray } from "../types";
-import { Vector3, Matrix, TmpVectors, Quaternion } from "../Maths/math.vector";
-import { Color4 } from "../Maths/math.color";
-import { VertexBuffer } from "../Buffers/buffer";
+import { type Nullable, type IndicesArray, type FloatArray } from "../types";
+import { Vector3, Matrix, TmpVectors, Quaternion } from "../Maths/math.vector.pure";
+import { Color4 } from "../Maths/math.color.pure";
+import { VertexBuffer } from "../Buffers/buffer.pure";
 import { VertexData } from "../Meshes/mesh.vertexData";
-import { Mesh } from "../Meshes/mesh";
-import { CreateDisc } from "../Meshes/Builders/discBuilder";
+import { Mesh } from "../Meshes/mesh.pure";
+import { CreateDisc } from "../Meshes/Builders/discBuilder.pure";
 import { EngineStore } from "../Engines/engineStore";
-import type { Scene, IDisposable } from "../scene";
-import type { Observer } from "../Misc/observable";
+import { type Scene, type IDisposable } from "../scene";
+import { type Observer } from "../Misc/observable";
 import { DepthSortedParticle, SolidParticle, ModelShape, SolidParticleVertex } from "./solidParticle";
-import type { TargetCamera } from "../Cameras/targetCamera";
+import { type TargetCamera } from "../Cameras/targetCamera";
 import { BoundingInfo } from "../Culling/boundingInfo";
 import { Axis } from "../Maths/math.axis";
 import { SubMesh } from "../Meshes/subMesh";
-import type { Material } from "../Materials/material";
-import { StandardMaterial } from "../Materials/standardMaterial";
-import { MultiMaterial } from "../Materials/multiMaterial";
-import type { PickingInfo } from "../Collisions/pickingInfo";
-import type { PBRMaterial } from "../Materials/PBR/pbrMaterial";
-import type { AbstractMesh } from "../Meshes/abstractMesh";
+import { type Material } from "../Materials/material";
+import { StandardMaterial } from "../Materials/standardMaterial.pure";
+import { MultiMaterial } from "../Materials/multiMaterial.pure";
+import { type PickingInfo } from "../Collisions/pickingInfo";
+import { type PBRMaterial } from "../Materials/PBR/pbrMaterial";
+import { type AbstractMesh } from "../Meshes/abstractMesh";
+import { type InstancedMesh } from "../Meshes/instancedMesh";
+import { Constants } from "../Engines/constants";
 
 /**
  * The SPS is a single updatable mesh. The solid particles are simply separate parts or faces of this big mesh.
@@ -133,6 +135,8 @@ export class SolidParticleSystem implements IDisposable {
     protected _computeParticleVertex: boolean = false;
     protected _computeBoundingBox: boolean = false;
     protected _autoFixFaceOrientation: boolean = false;
+    private _modelSideOrientation: Nullable<number> = null;
+    private _modelDefaultMaterialSideOrientation: Nullable<number> = null;
     protected _depthSortParticles: boolean = true;
     protected _camera: TargetCamera;
     protected _mustUnrotateFixedNormals = false;
@@ -355,6 +359,8 @@ export class SolidParticleSystem implements IDisposable {
      * Digests the mesh and generates as many solid particles in the system as wanted. Returns the SPS.
      * These particles will have the same geometry than the mesh parts and will be positioned at the same localisation than the mesh original places.
      * Thus the particles generated from `digest()` have their property `position` set yet.
+     * Source transforms are not applied, and winding is normalized to the initial SPS face-orientation convention.
+     * Later changes to the SPS mesh or material orientation apply to the whole system, including newly added models.
      * @param mesh ( Mesh ) is the mesh to be digested
      * @param options {facetNb} (optional integer, default 1) is the number of mesh facets per particle, this parameter is overridden by the parameter `number` if any
      * {delta} (optional integer, default 0) is the random extra number of facets per particle , each particle will have between `facetNb` and `facetNb + delta` facets
@@ -373,11 +379,16 @@ export class SolidParticleSystem implements IDisposable {
         let number: number = (options && options.number) || 0;
         let delta: number = (options && options.delta) || 0;
         const meshPos = <FloatArray>mesh.getVerticesData(VertexBuffer.PositionKind);
-        const meshInd = <IndicesArray>mesh.getIndices();
+        const material = this._useModelMaterial ? (mesh.material ?? this._setDefaultMaterial()) : null;
+        const indicesSideOrientation = this._getModelIndicesSideOrientation(material);
+        const meshInd = this._getModelIndices(mesh, indicesSideOrientation);
         const meshUV = <FloatArray>mesh.getVerticesData(this._getUVKind(mesh, options?.uvKind ?? 0));
-        const meshCol = <FloatArray>mesh.getVerticesData(VertexBuffer.ColorKind);
+        let meshCol = <FloatArray>mesh.getVerticesData(VertexBuffer.ColorKind);
         const meshNor = <FloatArray>mesh.getVerticesData(VertexBuffer.NormalKind);
         const storage = options && options.storage ? options.storage : null;
+        // Normalize vertex colors to RGBA (4 components) since the code below always reads 4 components per color.
+        // Source meshes (e.g. from glTF) may provide RGB (3 components) vertex colors.
+        meshCol = this._normalizeMeshVertexColors(mesh, meshPos, meshCol)!;
 
         let f: number = 0; // facet counter
         const totalFacets: number = meshInd.length / 3; // a facet is a triangle, so 3 indices
@@ -458,11 +469,8 @@ export class SolidParticleSystem implements IDisposable {
             if (this._particlesIntersect) {
                 bInfo = new BoundingInfo(minimum, maximum);
             }
-            let material = null;
-            if (this._useModelMaterial) {
-                material = mesh.material ? mesh.material : this._setDefaultMaterial();
-            }
             const modelShape = new ModelShape(this._shapeCounter, shape, shapeInd, shapeNor, shapeCol, shapeUV, null, null, material);
+            modelShape._indicesSideOrientation = indicesSideOrientation;
 
             // add the particle in the SPS
             const currentPos = this._positions.length;
@@ -766,13 +774,88 @@ export class SolidParticleSystem implements IDisposable {
         const sp = new SolidParticle(idx, id, idxpos, idxind, model, shapeId, idxInShape, this, bInfo);
         const target = storage ? storage : this.particles;
         target.push(sp);
+        if (!storage) {
+            this._idxOfId[id] = idx;
+        }
         return sp;
+    }
+
+    private _normalizeMeshVertexColors(mesh: AbstractMesh, meshPos: FloatArray, meshCol: Nullable<FloatArray>): Nullable<FloatArray> {
+        if (!meshCol) {
+            return meshCol;
+        }
+        const vertexCount = meshPos.length / 3;
+        if (!vertexCount) {
+            return meshCol;
+        }
+        const colorBuffer = mesh.getVertexBuffer(VertexBuffer.ColorKind);
+        const colorStride = colorBuffer ? colorBuffer.getSize() : Math.round(meshCol.length / vertexCount);
+        if (colorStride !== 3 || meshCol.length !== vertexCount * 3) {
+            return meshCol;
+        }
+        const rgba = new Float32Array(vertexCount * 4);
+        for (let i = 0; i < vertexCount; i++) {
+            const rgbIndex = i * 3;
+            const rgbaIndex = i * 4;
+            rgba[rgbaIndex] = meshCol[rgbIndex];
+            rgba[rgbaIndex + 1] = meshCol[rgbIndex + 1];
+            rgba[rgbaIndex + 2] = meshCol[rgbIndex + 2];
+            rgba[rgbaIndex + 3] = 1;
+        }
+        return rgba;
+    }
+
+    private _getModelIndicesSideOrientation(material: Nullable<Material>): number {
+        const meshOrientation = this._scene.useRightHandedSystem ? Constants.MATERIAL_ClockWiseSideOrientation : Constants.MATERIAL_CounterClockWiseSideOrientation;
+        if (this._modelSideOrientation === null) {
+            const defaultMaterial = !this._useModelMaterial && this._scene._hasDefaultMaterial ? this._scene.defaultMaterial : null;
+            this._modelDefaultMaterialSideOrientation = defaultMaterial?.sideOrientation ?? null;
+            this._modelSideOrientation = this._modelDefaultMaterialSideOrientation ?? meshOrientation;
+        }
+        const targetOrientation = (this._useModelMaterial ? material?.sideOrientation : null) ?? this._modelSideOrientation;
+        // Store a scene-independent convention for transfers between left- and right-handed scenes.
+        return targetOrientation === meshOrientation ? Constants.MATERIAL_CounterClockWiseSideOrientation : Constants.MATERIAL_ClockWiseSideOrientation;
+    }
+
+    private _flipModelIndices(indices: number[], start = 0, end = indices.length): void {
+        for (let i = start; i < end; i += 3) {
+            const second = indices[i + 1];
+            indices[i + 1] = indices[i + 2];
+            indices[i + 2] = second;
+        }
+    }
+
+    private _getModelIndices(mesh: AbstractMesh, targetOrientation: number): number[] {
+        const indices = Array.from(mesh.getIndices()!);
+        const model = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : mesh;
+        const sourceScene = mesh.getScene();
+        const meshOrientation = sourceScene.useRightHandedSystem ? Constants.MATERIAL_ClockWiseSideOrientation : Constants.MATERIAL_CounterClockWiseSideOrientation;
+        const defaultMaterial = !this._useModelMaterial && this._scene._hasDefaultMaterial ? this._scene.defaultMaterial : null;
+        const sourceMaterial = mesh.material ?? (sourceScene._hasDefaultMaterial ? sourceScene.defaultMaterial : null);
+        const modelOrientation = model instanceof Mesh ? model.sideOrientation : meshOrientation;
+        const subMeshCount = Math.max(1, model.subMeshes.length);
+        for (let subMeshIndex = 0; subMeshIndex < subMeshCount; subMeshIndex++) {
+            const subMesh = model.subMeshes[subMeshIndex];
+            const material = subMesh?.getMaterial() ?? sourceMaterial;
+            // A shared default-material override changes rendering globally, not the stored geometry convention.
+            const materialOrientation = !this._useModelMaterial && material === defaultMaterial ? this._modelDefaultMaterialSideOrientation : material?.sideOrientation;
+            const orientation = materialOrientation ?? modelOrientation;
+            const indicesOrientation = orientation === meshOrientation ? Constants.MATERIAL_CounterClockWiseSideOrientation : Constants.MATERIAL_ClockWiseSideOrientation;
+            if (indicesOrientation !== targetOrientation) {
+                const start = subMesh?.indexStart ?? 0;
+                const end = subMesh ? start + subMesh.indexCount : indices.length;
+                this._flipModelIndices(indices, start, end);
+            }
+        }
+        return indices;
     }
 
     /**
      * Adds some particles to the SPS from the model shape. Returns the shape id.
      * Please read the doc : https://doc.babylonjs.com/features/featuresDeepDive/particles/solid_particle_system/immutable_sps
      * @param mesh is any Mesh object that will be used as a model for the solid particles. If the mesh does not have vertex normals, it will turn on the recomputeNormals attribute.
+     * Only local geometry is copied: source transforms are not applied, and winding is normalized to the initial SPS face-orientation convention.
+     * Later changes to the SPS mesh or material orientation apply to the whole system, including newly added models.
      * @param nb (positive integer) the number of particles to be created from this model
      * @param options {positionFunction} is an optional javascript function to called for each particle on SPS creation.
      * {vertexFunction} is an optional javascript function to called for each vertex of each particle on SPS creation
@@ -784,12 +867,16 @@ export class SolidParticleSystem implements IDisposable {
      */
     public addShape(mesh: AbstractMesh, nb: number, options?: { positionFunction?: any; vertexFunction?: any; storage?: [] }): number {
         const meshPos = <FloatArray>mesh.getVerticesData(VertexBuffer.PositionKind);
-        const meshInd = <IndicesArray>mesh.getIndices();
+        const material = this._useModelMaterial ? (mesh.material ?? this._setDefaultMaterial()) : null;
+        const indicesSideOrientation = this._getModelIndicesSideOrientation(material);
+        const indices = this._getModelIndices(mesh, indicesSideOrientation);
         const meshUV = <FloatArray>mesh.getVerticesData(VertexBuffer.UVKind);
-        const meshCol = <FloatArray>mesh.getVerticesData(VertexBuffer.ColorKind);
+        let meshCol = <FloatArray>mesh.getVerticesData(VertexBuffer.ColorKind);
         const meshNor = <FloatArray>mesh.getVerticesData(VertexBuffer.NormalKind);
         this.recomputeNormals = meshNor ? false : true;
-        const indices = Array.from(meshInd);
+        // Normalize vertex colors to RGBA (4 components) since _meshBuilder always reads 4 components per color.
+        // Source meshes (e.g. from glTF) may provide RGB (3 components) vertex colors.
+        meshCol = this._normalizeMeshVertexColors(mesh, meshPos, meshCol)!;
         const shapeNormals = meshNor ? Array.from(meshNor) : [];
         const shapeColors = meshCol ? Array.from(meshCol) : [];
         const storage = options && options.storage ? options.storage : null;
@@ -803,15 +890,12 @@ export class SolidParticleSystem implements IDisposable {
 
         const posfunc = options ? options.positionFunction : null;
         const vtxfunc = options ? options.vertexFunction : null;
-        let material = null;
-        if (this._useModelMaterial) {
-            material = mesh.material ? mesh.material : this._setDefaultMaterial();
-        }
         const modelShape = new ModelShape(this._shapeCounter, shape, indices, shapeNormals, shapeColors, shapeUV, posfunc, vtxfunc, material);
+        modelShape._indicesSideOrientation = indicesSideOrientation;
 
         // particles
         for (let i = 0; i < nb; i++) {
-            this._insertNewParticle(this.nbParticles, i, modelShape, shape, meshInd, meshUV, meshCol, meshNor, bbInfo, storage, options);
+            this._insertNewParticle(this.nbParticles, i, modelShape, shape, indices, meshUV, meshCol, meshNor, bbInfo, storage, options);
         }
         this._shapeCounter++;
         this._isNotBuilt = true; // buildMesh() call is now expected for setParticles() to work
@@ -964,6 +1048,7 @@ export class SolidParticleSystem implements IDisposable {
 
     /**
      * Inserts some pre-created particles in the solid particle system so that they can be managed by setParticles().
+     * Stored model winding is adapted to this SPS without modifying the source model.
      * @param solidParticleArray an array populated with Solid Particles objects
      * @returns the SPS
      */
@@ -974,9 +1059,31 @@ export class SolidParticleSystem implements IDisposable {
         let idxInShape = 0;
         let currentShapeId = solidParticleArray[0].shapeId;
         const nb = solidParticleArray.length;
+        const models = new Map<ModelShape, ModelShape>();
         for (let i = 0; i < nb; i++) {
             const sp = solidParticleArray[i];
-            const model = sp._model;
+            let model = models.get(sp._model);
+            if (!model) {
+                model = sp._model;
+                const indicesSideOrientation = this._getModelIndicesSideOrientation(model._material);
+                if (model._indicesSideOrientation !== null && model._indicesSideOrientation !== indicesSideOrientation) {
+                    const indices = model._indices.slice();
+                    this._flipModelIndices(indices);
+                    model = new ModelShape(
+                        model.shapeId,
+                        model._shape,
+                        indices,
+                        model._normals,
+                        model._shapeColors,
+                        model._shapeUV,
+                        model._positionFunction,
+                        model._vertexFunction,
+                        model._material
+                    );
+                    model._indicesSideOrientation = indicesSideOrientation;
+                }
+                models.set(sp._model, model);
+            }
             const shape = model._shape;
             const meshInd = model._indices;
             const meshUV = model._shapeUV;
@@ -1620,7 +1727,10 @@ export class SolidParticleSystem implements IDisposable {
         const particles = this.particles;
         const idx = this._idxOfId[id];
         if (idx !== undefined) {
-            return particles[idx];
+            const indexed = particles[idx];
+            if (indexed && indexed.id == id) {
+                return indexed;
+            }
         }
         let i = 0;
         const nb = this.nbParticles;

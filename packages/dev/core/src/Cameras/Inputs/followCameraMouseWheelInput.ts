@@ -1,13 +1,11 @@
-import type { Nullable } from "../../types";
+import { type Nullable } from "../../types";
 import { serialize } from "../../Misc/decorators";
-import type { EventState, Observer } from "../../Misc/observable";
-import type { FollowCamera } from "../../Cameras/followCamera";
-import type { ICameraInput } from "../../Cameras/cameraInputsManager";
-import { CameraInputTypes } from "../../Cameras/cameraInputsManager";
-import type { PointerInfo } from "../../Events/pointerEvents";
-import { PointerEventTypes } from "../../Events/pointerEvents";
-import type { IWheelEvent } from "../../Events/deviceInputEvents";
-import { Tools } from "../../Misc/tools";
+import { type EventState, type Observer } from "../../Misc/observable";
+import { type FollowCamera } from "../../Cameras/followCamera";
+import { type ICameraInput, CameraInputTypes } from "../../Cameras/cameraInputsManager";
+import { type PointerInfo, PointerEventTypes } from "../../Events/pointerEvents";
+import { type IWheelEvent } from "../../Events/deviceInputEvents";
+import { Tools } from "../../Misc/tools.pure";
 import { Logger } from "core/Misc/logger";
 
 /**
@@ -71,7 +69,7 @@ export class FollowCameraMouseWheelInput implements ICameraInput<FollowCamera> {
 
             const wheelDelta = Math.max(-1, Math.min(1, event.deltaY));
             if (this.wheelDeltaPercentage) {
-                if (+this.axisControlRadius + +this.axisControlHeight + +this.axisControlRotation) {
+                if (+this.axisControlRadius + +this.axisControlHeight + +this.axisControlRotation > 1) {
                     Logger.Warn(
                         "wheelDeltaPercentage only usable when mouse wheel " +
                             "controls ONE axis. " +
@@ -132,7 +130,7 @@ export class FollowCameraMouseWheelInput implements ICameraInput<FollowCamera> {
      * @returns the class name
      */
     public getClassName(): string {
-        return "ArcRotateCameraMouseWheelInput";
+        return "FollowCameraMouseWheelInput";
     }
 
     /**

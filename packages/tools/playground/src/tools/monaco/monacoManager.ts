@@ -1,7 +1,7 @@
 /* eslint-disable no-await-in-loop */
 /* eslint-disable @typescript-eslint/no-floating-promises */
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api";
-import type { GlobalState } from "../../globalState";
+import { type GlobalState, type IDiagnosticInfo, type IGetRunnableOptions } from "../../globalState";
 import { Utilities } from "../utilities";
 import { Logger, Observable } from "@dev/core";
 import { debounce } from "../debounce";
@@ -17,14 +17,12 @@ import { TemplatesService } from "./completion/templatesService";
 import { CompletionService } from "./completion/completionService";
 import { CodeAnalysisService } from "./analysis/codeAnalysisService";
 import { DefinitionService } from "./navigation/definitionService";
-import type { V2RunnerOptions } from "./run/runner";
-import type { SnippetData } from "../snippet";
-import { ManifestVersion, type V2Manifest } from "../snippet";
-import { CreateV2Runner } from "./run/runner";
+import { type V2RunnerOptions, CreateV2Runner, RunTypeScriptDiagnosticsAsync } from "./run/runner";
+import { type SnippetData, ManifestVersion, type V2Manifest } from "../snippet";
 import { CompilationError } from "../../components/errorDisplayComponent";
 import { ParseSpec } from "./typings/utils";
 import { CodeLensService } from "./codeLens/codeLensProvider";
-import type { RequestLocalResolve } from "./typings/types";
+import { type RequestLocalResolve } from "./typings/types";
 import { WriteLastLocal, ReadLastLocal } from "../localSession";
 
 interface IRunConfig {
@@ -54,7 +52,12 @@ export class MonacoManager {
     private _lastRunConfig: IRunConfig | null = null;
     private _lastRunConfigHash: string | null = null;
 
-    private _hydrating = false;
+    private _hydratingGeneration?: number;
+    private _switchingHydratedLanguage = false;
+    private get _hydrating() {
+        return this._hydratingGeneration === this.globalState.documentGeneration;
+    }
+    private _diagnosticsGeneration = 0;
     private _initialized = false;
     private _skipOnceLocal = false;
 
@@ -72,13 +75,16 @@ export class MonacoManager {
 
         globalState.onNewRequiredObservable.add(() => {
             if (Utilities.CheckSafeMode("Are you sure you want to create a new playground?")) {
-                this._setNewContent();
-                this._resetEditor(true);
+                this._newDocument(true);
             }
         });
+        globalState.onRestoreUntitledDocumentObservable.add(() => this._newDocument(false));
 
         globalState.onClearRequiredObservable.add(() => {
             if (Utilities.CheckSafeMode("Are you sure you want to remove all your code?")) {
+                if (globalState.loadingCodeInProgress || globalState.unsupportedPlaygroundDocument) {
+                    globalState.resetDocument();
+                }
                 this._editorHost.editor?.setValue("");
                 this._resetEditor();
             }
@@ -111,7 +117,7 @@ export class MonacoManager {
             if (this._editorHost.editor) {
                 this._editorHost.editor.setValue(code);
                 this._files.setDirty(false);
-                this.globalState.onRunRequiredObservable.notifyObservers();
+                this.globalState.onEditorContentReadyObservable.notifyObservers();
                 this._syncBareImportStubsAsync();
             } else {
                 this.globalState.currentCode = code;
@@ -131,7 +137,11 @@ export class MonacoManager {
             this._editorHost.editor?.updateOptions({ fontSize: parseInt(Utilities.ReadStringFromStore("font-size", "14")) } as any);
         });
 
-        globalState.onLanguageChangedObservable.add(async () => {
+        globalState.onLanguageChangedObservable.add(() => {
+            if (this._switchingHydratedLanguage) {
+                return;
+            }
+            globalState.resetDocument();
             this._setNewContent();
             this._syncBareImportStubsAsync();
             this.invalidateRunnerCache();
@@ -145,12 +155,21 @@ export class MonacoManager {
 
         // V2 hydrate
         this.globalState.onV2HydrateRequiredObservable.add(async ({ files, entry, imports, language }) => {
-            this._hydrating = true;
-            while (!this._initialized) {
+            const generation = globalState.documentGeneration;
+            this._hydratingGeneration = generation;
+            while (!this._initialized && this._hydrating) {
                 await new Promise((resolve) => setTimeout(resolve, 100));
             }
+            if (generation !== globalState.documentGeneration) {
+                return;
+            }
             if (language !== this.globalState.language) {
-                Utilities.SwitchLanguage(language, this.globalState, true);
+                this._switchingHydratedLanguage = true;
+                try {
+                    Utilities.SwitchLanguage(language, this.globalState, true);
+                } finally {
+                    this._switchingHydratedLanguage = false;
+                }
             }
             const first = entry && files[entry] ? entry : Object.keys(files)[0];
             this.setFiles(files, first, entry, imports);
@@ -161,10 +180,17 @@ export class MonacoManager {
             this._tsPipeline.forceSyncModels();
 
             // Sync ATA after hydration to ensure types are loaded
-            await this._syncBareImportStubsAsync();
-
-            globalState.onRunRequiredObservable.notifyObservers();
-            this._hydrating = false;
+            try {
+                await this._syncBareImportStubsAsync();
+            } finally {
+                if (this._hydratingGeneration === generation) {
+                    this._hydratingGeneration = undefined;
+                }
+            }
+            if (generation !== globalState.documentGeneration) {
+                return;
+            }
+            this._files.setDirty(false);
 
             const lastLocalJson = ReadLastLocal(this.globalState);
             if (lastLocalJson) {
@@ -186,14 +212,39 @@ export class MonacoManager {
                     }
                 } catch {}
             }
+
+            globalState.onEditorContentReadyObservable.notifyObservers({ skipDiagnostics: true });
         });
 
         this.globalState.onFilesChangedObservable.add(() => {
+            // Create models for any new files that don't have models yet,
+            // and sync content for existing models that have changed externally.
+            for (const [path, code] of Object.entries(this.globalState.files)) {
+                if (!this._files.has(path)) {
+                    this._files.addFile(path, code, (p, c) => {
+                        this.globalState.files[p] = c;
+                        this._files.setDirty(true);
+                    });
+                } else {
+                    const model = this._files.getModel(path);
+                    if (model && model.getValue() !== code) {
+                        model.setValue(code);
+                    }
+                }
+            }
+
+            // Remove models for files that no longer exist.
+            for (const path of this._files.paths()) {
+                if (!(path in this.globalState.files)) {
+                    this._files.removeFile(path);
+                }
+            }
+
             // Prevent worker restart during hydration to avoid race conditions
             if (!this._hydrating) {
                 this._tsPipeline.forceSyncModels();
+                this._tsPipeline.addWorkspaceFileDeclarations(this.globalState.files || {});
             }
-            this._tsPipeline.addWorkspaceFileDeclarations(this.globalState.files || {});
             this.invalidateRunnerCache();
         });
 
@@ -207,6 +258,24 @@ export class MonacoManager {
 
         // Initialize getRunnable as a bound method
         this.globalState.getRunnable = this.getRunnableAsync.bind(this);
+
+        // Expose diagnostics from Monaco editor markers.
+        this.globalState.getDiagnostics = () => {
+            const result: IDiagnosticInfo[] = [];
+            const markers = monaco.editor.getModelMarkers({});
+            for (const marker of markers) {
+                const uri = marker.resource?.path ?? "";
+                const fileName = uri.startsWith("/pg/") ? uri.slice(4) : uri;
+                result.push({
+                    file: fileName,
+                    message: marker.message,
+                    severity: marker.severity === monaco.MarkerSeverity.Error ? "error" : marker.severity === monaco.MarkerSeverity.Warning ? "warning" : "info",
+                    line: marker.startLineNumber,
+                    column: marker.startColumn,
+                });
+            }
+            return result;
+        };
     }
 
     private _initializeFileState(entry: string) {
@@ -357,23 +426,47 @@ export class MonacoManager {
 
     /**
      * Get or create a V2 runner with caching based on configuration
+     * @param runOptions Optional per-run flags (skipDiagnostics, active-run guard)
      * @returns Promise that resolves to a V2Runner instance
      */
-    public async getRunnableAsync() {
+    public async getRunnableAsync(runOptions?: IGetRunnableOptions) {
         const manifest = this.manifest;
+        const skipDiagnostics = !!runOptions?.skipDiagnostics;
+
+        const onDiagnosticError: V2RunnerOptions["onDiagnosticError"] = ({ path, message, line, column }) => {
+            if (this.globalState.unsupportedPlaygroundDocument || runOptions?.isRunActive?.() === false) {
+                return;
+            }
+            const err = new CompilationError();
+            err.message = `${path}:${line}:${column} ${message}`;
+            err.lineNumber = line;
+            err.columnNumber = column;
+            this.globalState.onErrorObservable.notifyObservers(err);
+        };
 
         const options: V2RunnerOptions = {
             monaco,
             createModelsIfMissing: true,
             importMapId: "pg-v2-import-map",
-            skipDiagnostics: this._hydrating, // Skip diagnostics during hydration to avoid timeouts
-            onDiagnosticError: ({ path, message, line, column }) => {
-                const err = new CompilationError();
-                err.message = `${path}:${line}:${column} ${message}`;
-                err.lineNumber = line;
-                err.columnNumber = column;
-                this.globalState.onErrorObservable.notifyObservers(err);
-            },
+            // Diagnostics are scheduled independently of the compiled runner cache below.
+            skipDiagnostics: true,
+            onDiagnosticError,
+            isRunActive: runOptions?.isRunActive,
+            signal: runOptions?.signal,
+        };
+
+        const scheduleDiagnosticsIfRequested = () => {
+            if (skipDiagnostics || (runOptions?.isRunActive && !runOptions.isRunActive())) {
+                return;
+            }
+            const diagGen = ++this._diagnosticsGeneration;
+            const isRunActive = () => this._diagnosticsGeneration === diagGen && (runOptions?.isRunActive?.() ?? true);
+            void RunTypeScriptDiagnosticsAsync(manifest, {
+                monaco,
+                createModelsIfMissing: true,
+                onDiagnosticError,
+                isRunActive,
+            });
         };
 
         const config: IRunConfig = { manifest, options };
@@ -381,6 +474,7 @@ export class MonacoManager {
 
         // Check if we can reuse the existing runner
         if (this._lastRunConfig && this._lastRunConfigHash === configHash && this.globalState.currentRunner && this._isConfigurationEquivalent(this._lastRunConfig, config)) {
+            scheduleDiagnosticsIfRequested();
             return this.globalState.currentRunner;
         }
 
@@ -395,17 +489,29 @@ export class MonacoManager {
             }
         }
 
+        if (runOptions?.signal?.aborted || (runOptions?.isRunActive && !runOptions.isRunActive())) {
+            throw new Error("Run was superseded before runner creation.");
+        }
+
         // Dispose the previous runner if it exists
         try {
             this.globalState.currentRunner?.dispose?.();
         } catch {}
+        this.globalState.currentRunner = undefined;
 
         // Create new runner and cache the configuration
-        this.globalState.currentRunner = await CreateV2Runner(manifest, options, this._tsPipeline);
+        const newRunner = await CreateV2Runner(manifest, options, this._tsPipeline);
+        if (runOptions?.signal?.aborted || (runOptions?.isRunActive && !runOptions.isRunActive())) {
+            newRunner.dispose?.();
+            throw new Error("Run was superseded after runner creation.");
+        }
+        this.globalState.currentRunner = newRunner;
         this._lastRunConfig = config;
         this._lastRunConfigHash = configHash;
 
-        return this.globalState.currentRunner;
+        scheduleDiagnosticsIfRequested();
+
+        return newRunner;
     }
 
     /**
@@ -448,6 +554,7 @@ export class MonacoManager {
     public invalidateRunnerCache(): void {
         this._lastRunConfig = null;
         this._lastRunConfigHash = null;
+        this._diagnosticsGeneration++;
     }
 
     private _createEditor() {
@@ -503,10 +610,7 @@ export class MonacoManager {
         });
         if (this.globalState.currentCode) {
             this._editorHost.editor.setValue(this.globalState.currentCode);
-        }
-
-        if (this.globalState.currentCode) {
-            this.globalState.onRunRequiredObservable.notifyObservers();
+            this.globalState.onEditorContentReadyObservable.notifyObservers();
         }
 
         this._editorHost.editor.onDidChangeModel(() => {
@@ -565,29 +669,37 @@ export class MonacoManager {
         ];
 
         // snapshot/version/local overrides
-        let snapshot: string;
-        if (window.location.search.indexOf("snapshot=") !== -1) {
-            snapshot = window.location.search.split("snapshot=")[1].split("&")[0];
+        // Keep literal "+" characters (valid in git refs) instead of decoding them as spaces.
+        const searchParams = new URLSearchParams(window.location.search.replace(/\+/g, "%2B"));
+        const snapshot = searchParams.get("snapshot");
+        if (snapshot) {
+            const encodedSnapshot = snapshot.split("/").map(encodeURIComponent).join("/");
             for (let i = 0; i < declarations.length; i++) {
-                declarations[i] = declarations[i].replace("https://preview.babylonjs.com", "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/" + snapshot);
+                declarations[i] = declarations[i].replace("https://preview.babylonjs.com", "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/" + encodedSnapshot);
             }
         }
 
-        let version: string;
-        if (window.location.search.indexOf("version=") !== -1) {
-            version = window.location.search.split("version=")[1].split("&")[0];
+        const version = searchParams.get("version");
+        if (version) {
+            const encodedVersion = encodeURIComponent(version);
             for (let i = 0; i < declarations.length; i++) {
-                declarations[i] = declarations[i].replace("https://preview.babylonjs.com", "https://cdn.babylonjs.com/v" + version);
+                declarations[i] = declarations[i].replace("https://preview.babylonjs.com", "https://cdn.babylonjs.com/v" + encodedVersion);
             }
         }
 
         if (location.hostname === "localhost" && location.search.indexOf("dist") === -1) {
+            const cdnPort = (window as any).__CDN_PORT__ || 1337;
             for (let i = 0; i < declarations.length; i++) {
-                declarations[i] = declarations[i].replace("https://preview.babylonjs.com/", "//localhost:1337/");
+                declarations[i] = declarations[i].replace("https://preview.babylonjs.com/", `//localhost:${cdnPort}/`);
             }
         }
 
-        if (location.href.indexOf("BabylonToolkit") !== -1 || Utilities.ReadBoolFromStore("babylon-toolkit", false) || Utilities.ReadBoolFromStore("babylon-toolkit-used", false)) {
+        const toolkitExplicit = localStorage.getItem("babylon-toolkit");
+        if (
+            location.href.indexOf("BabylonToolkit") !== -1 ||
+            Utilities.ReadBoolFromStore("babylon-toolkit", false) ||
+            (toolkitExplicit !== "false" && Utilities.ReadBoolFromStore("babylon-toolkit-used", false))
+        ) {
             declarations.push("https://cdn.jsdelivr.net/gh/BabylonJS/BabylonToolkit@master/Runtime/babylon.toolkit.d.ts");
             declarations.push("https://cdn.jsdelivr.net/gh/BabylonJS/BabylonToolkit@master/Runtime/default.playground.d.ts");
         }
@@ -595,7 +707,7 @@ export class MonacoManager {
         const timestamp = (typeof globalThis !== "undefined" && (globalThis as any).__babylonSnapshotTimestamp__) || 0;
         if (timestamp) {
             for (let i = 0; i < declarations.length; i++) {
-                if (declarations[i].indexOf("preview.babylonjs.com") !== -1) {
+                if (new URL(declarations[i], window.location.href).hostname === "preview.babylonjs.com") {
                     declarations[i] = declarations[i] + "?t=" + timestamp;
                 }
             }
@@ -606,12 +718,15 @@ export class MonacoManager {
         const fallbackUrl = "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/heads/master";
         for (const response of responses) {
             if (!response.ok) {
-                const fallbackResponse = await fetch(response.url.replace("https://preview.babylonjs.com", fallbackUrl));
-                if (fallbackResponse.ok) {
-                    libContent += await fallbackResponse.text();
-                } else {
-                    Logger.Log(`missing declaration: ${response.url}`);
+                const responseUrl = new URL(response.url);
+                if (responseUrl.hostname === "preview.babylonjs.com") {
+                    const fallbackResponse = await fetch(`${fallbackUrl}${responseUrl.pathname}${responseUrl.search}`);
+                    if (fallbackResponse.ok) {
+                        libContent += await fallbackResponse.text();
+                        continue;
+                    }
                 }
+                Logger.Log(`missing declaration: ${response.url}`);
             } else {
                 libContent += await response.text();
             }
@@ -624,11 +739,9 @@ declare var canvas: HTMLCanvasElement;
 
         this._tsPipeline.setup(libContent);
 
-        // Register completion provider
-        this._completions.register(this.globalState.language as "JS" | "TS", this._templates.templates);
-
-        // Register code lens
-        this._codeLens.register(this.globalState.language as "JS" | "TS");
+        const playgroundLanguages = ["javascript", "typescript"];
+        this._completions.register(playgroundLanguages, this._templates.templates);
+        this._codeLens.register(playgroundLanguages);
 
         // Install definition provider
         this._definitions.installProvider();
@@ -743,7 +856,13 @@ export { Playground };`;
         this._initializeFileState(entry);
         this.globalState.onFilesChangedObservable.notifyObservers();
         this.globalState.onManifestChangedObservable.notifyObservers();
-        this.globalState.onRunRequiredObservable.notifyObservers();
+        this.globalState.onEditorContentReadyObservable.notifyObservers();
+    }
+
+    private _newDocument(pushHistoryEntry: boolean) {
+        this.globalState.resetDocument(pushHistoryEntry);
+        this._setNewContent();
+        this._resetEditor(true);
     }
 
     private _setNewContent() {
@@ -762,18 +881,11 @@ export { Playground };`;
         this.globalState.importsMap = {};
         this.globalState.entryFilePath = undefined as any;
         this.globalState.activeFilePath = undefined as any;
-        this.globalState.currentSnippetToken = "";
 
         this.globalState.onFilesChangedObservable.notifyObservers();
         this.globalState.onManifestChangedObservable.notifyObservers();
 
         this._setDefaultContent();
-
-        this.globalState.onRunRequiredObservable.notifyObservers();
-
-        if (location.pathname.indexOf("pg/") !== -1) {
-            (window as any).location.pathname = "";
-        }
 
         this._syncBareImportStubsAsync();
     }
@@ -958,7 +1070,6 @@ export { Playground };`;
         const files: Array<{ path: string; content: string; lastModified: number }> = [];
         const skipDir = /^(node_modules|\.git|\.hg|\.svn|\.idea|\.vscode)$/i;
         const walkAsync = async (dir: FileSystemDirectoryHandle, prefix = "") => {
-            // @ts-expect-error: .values() is not in TS lib yet
             for await (const entry of dir.values()) {
                 if (entry.kind === "directory") {
                     if (skipDir.test(entry.name)) {
@@ -1017,6 +1128,7 @@ export { Playground };`;
 
     public dispose() {
         Logger.Log("Disposing monaco manager");
+        this._diagnosticsGeneration++;
         this._typings?.dispose();
         this._files?.dispose();
         this._tsPipeline?.dispose();

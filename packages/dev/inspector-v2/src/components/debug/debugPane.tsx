@@ -1,4 +1,4 @@
-import type { AbstractMesh, Mesh, Scene } from "core/index";
+import { type AbstractMesh, type Mesh, type Scene } from "core/index";
 
 import { FontAsset } from "addons/msdfText/fontAsset";
 import { TextRenderer } from "addons/msdfText/textRenderer";
@@ -14,7 +14,7 @@ import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { GridMaterial } from "materials/grid/gridMaterial";
 import { SwitchPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/switchPropertyLine";
 import { AccordionSection } from "shared-ui-components/fluent/primitives/accordion";
-import { ExtensibleAccordion } from "../extensibleAccordion";
+import { ExtensibleAccordion } from "shared-ui-components/modularTool/components/extensibleAccordion";
 import { BoundProperty } from "../properties/boundProperty";
 
 export const HelpersDebugSectionIdentity = Symbol("Helpers");
@@ -140,6 +140,20 @@ const SwitchNameViewerAsync = async function (scene: Scene) {
     }
 };
 
+const SwitchGsLodDebug = function (scene: Scene) {
+    const enabled = !scene.reservedDataStore.gsLodDebug;
+    scene.reservedDataStore.gsLodDebug = enabled;
+
+    for (const mesh of scene.meshes) {
+        if (mesh.getClassName() === "GaussianSplattingStream") {
+            const stream = mesh as unknown as { debugDisplay: boolean; debugLodSource: "optimal" | "current" };
+            // Color the boxes by the LOD each node is actually rendering (matches the toggle description).
+            stream.debugLodSource = "current";
+            stream.debugDisplay = enabled;
+        }
+    }
+};
+
 export const DebugPane: typeof ExtensibleAccordion<Scene> = (props) => {
     const scene = props.context;
 
@@ -178,6 +192,12 @@ export const DebugPane: typeof ExtensibleAccordion<Scene> = (props) => {
                     description="Display mesh names."
                     value={!!scene.reservedDataStore.textRenderersHook}
                     onChange={() => void SwitchNameViewerAsync(scene)}
+                />
+                <SwitchPropertyLine
+                    label="GS LoD"
+                    description="Display Gaussian Splatting streaming LOD node boxes, colored by the LOD each node is currently rendering."
+                    value={!!scene.reservedDataStore.gsLodDebug}
+                    onChange={() => SwitchGsLodDebug(scene)}
                 />
             </AccordionSection>
             <AccordionSection title="Texture Channels">

@@ -1,8 +1,8 @@
-import type { INodeData } from "shared-ui-components/nodeGraphSystem/interfaces/nodeData";
+import { type INodeData } from "shared-ui-components/nodeGraphSystem/interfaces/nodeData";
 import { ConnectionPointType, type AnyInputBlock } from "smart-filters";
 import { InputDisplayManager } from "../graphSystem/display/inputDisplayManager.js";
 import { WebCamInputBlockName } from "./editorBlocks/blockNames.js";
-import type { WebCamInputBlock } from "./editorBlocks/webCamInputBlock/webCamInputBlock.js";
+import { type WebCamInputBlock } from "./editorBlocks/webCamInputBlock/webCamInputBlock.js";
 
 /**
  * Optional override of the InputDisplayManager to provide custom display for particular blocks if desired.
@@ -23,7 +23,7 @@ export class CustomInputDisplayManager extends InputDisplayManager {
         if (inputBlock.type === ConnectionPointType.Texture && inputBlock.name === WebCamInputBlockName) {
             const webCamInputBlock = inputBlock as WebCamInputBlock;
             value = webCamInputBlock.webcamSource?.label ?? "Default";
-            contentArea.innerHTML = value;
+            contentArea.textContent = value;
         } else {
             return super.updatePreviewContent(nodeData, contentArea);
         }

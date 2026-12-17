@@ -1,11 +1,11 @@
 import { Observable } from "../../Misc/observable";
-import type { Nullable } from "../../types";
+import { type Nullable } from "../../types";
 import { SoundState } from "../soundState";
 import { AudioNodeType } from "./abstractAudioNode";
-import type { _AbstractSoundInstance } from "./abstractSoundInstance";
+import { type _AbstractSoundInstance } from "./abstractSoundInstance";
 import { AbstractSoundSource, type ISoundSourceOptions } from "./abstractSoundSource";
-import type { AudioEngineV2 } from "./audioEngineV2";
-import type { IVolumeAudioOptions } from "./subNodes/volumeAudioSubNode";
+import { type AudioEngineV2 } from "./audioEngineV2";
+import { type IVolumeAudioOptions } from "./subNodes/volumeAudioSubNode";
 
 /** @internal */
 export interface IAbstractSoundOptionsBase {
@@ -107,6 +107,11 @@ export abstract class AbstractSound extends AbstractSoundSource {
 
     public set loop(value: boolean) {
         this._options.loop = value;
+
+        const it = this._instances.values();
+        for (let instance = it.next(); !instance.done; instance = it.next()) {
+            instance.value.loop = value;
+        }
     }
 
     /**
@@ -169,22 +174,25 @@ export abstract class AbstractSound extends AbstractSoundSource {
         }
 
         this._state = SoundState.Paused;
+        this.engine._onSoundPlaybackStateChanged();
     }
 
     /**
      * Resumes the sound.
+     * @param options The options to use when resuming the sound. Only options explicitly set here override the paused instance's current options; unset options keep their paused values so playback continues from where it was paused.
      */
-    public resume(): void {
+    public resume(options?: Partial<IAbstractSoundPlayOptions>): void {
         if (this._state !== SoundState.Paused) {
             return;
         }
 
         const it = this._instances.values();
         for (let next = it.next(); !next.done; next = it.next()) {
-            next.value.resume();
+            next.value.resume(options);
         }
 
         this._state = SoundState.Started;
+        this.engine._onSoundPlaybackStateChanged();
     }
 
     /**
@@ -200,12 +208,14 @@ export abstract class AbstractSound extends AbstractSoundSource {
         }
 
         instance.onEndedObservable.addOnce(this._onInstanceEnded);
+        instance.onStateChangedObservable.add(this._onInstanceStateChanged);
         this._privateInstances.add(instance);
         this._newestInstance = instance;
     }
 
     protected _afterPlay(instance: _AbstractSoundInstance): void {
         this._state = instance.state;
+        this.engine._onSoundPlaybackStateChanged();
     }
 
     protected _getNewestInstance(): Nullable<_AbstractSoundInstance> {
@@ -245,6 +255,7 @@ export abstract class AbstractSound extends AbstractSoundSource {
             this._newestInstance = null;
         }
 
+        instance.onStateChangedObservable.removeCallback(this._onInstanceStateChanged);
         this._privateInstances.delete(instance);
 
         if (this._instances.size === 0) {
@@ -253,5 +264,11 @@ export abstract class AbstractSound extends AbstractSoundSource {
         }
 
         instance.dispose();
+
+        this.engine._onSoundPlaybackStateChanged();
+    };
+
+    private _onInstanceStateChanged: (instance: _AbstractSoundInstance) => void = (_instance) => {
+        this.engine._onSoundPlaybackStateChanged();
     };
 }

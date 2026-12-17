@@ -1,22 +1,22 @@
-import type {
-    Nullable,
-    AbstractEngine,
-    DrawWrapper,
-    IColor4Like,
-    Layer,
-    FrameGraphTextureHandle,
-    Effect,
-    FrameGraphTextureManager,
-    ObjectRenderer,
-    Scene,
-    FrameGraphRenderTarget,
-    InternalTexture,
-    UtilityLayerRenderer,
-    IStencilState,
-    IStencilStateProperties,
+import {
+    type Nullable,
+    type AbstractEngine,
+    type DrawWrapper,
+    type IColor4Like,
+    type Layer,
+    type FrameGraphTextureHandle,
+    type Effect,
+    type FrameGraphTextureManager,
+    type ObjectRenderer,
+    type Scene,
+    type FrameGraphRenderTarget,
+    type InternalTexture,
+    type UtilityLayerRenderer,
+    type IStencilState,
+    type IStencilStateProperties,
 } from "core/index";
 import { Constants } from "../Engines/constants";
-import { EffectRenderer } from "../Materials/effectRenderer";
+import { EffectRenderer } from "../Materials/effectRenderer.pure";
 import { CopyTextureToTexture } from "../Misc/copyTextureToTexture";
 import { FrameGraphContext } from "./frameGraphContext";
 import { IsDepthTexture } from "../Materials/Textures/textureHelper.functions";
@@ -125,14 +125,15 @@ export class FrameGraphRenderContext extends FrameGraphContext {
     }
 
     /**
-     * Clears the color attachments of the current render target
+     * Clears the color attachments of the current render target.
+     *
+     * Float, signed-integer, and unsigned-integer attachments can be mixed in the same layout.
      * @param color Defines the color to use
      * @param attachments The attachments to clear
      */
     public clearColorAttachments(color: Nullable<IColor4Like>, attachments: number[]): void {
         this._applyRenderTarget();
-        this._engine.bindAttachments(attachments);
-        this._engine.clear(color, true, false, false);
+        this._engine.clearAttachments(color, attachments, true, false, false);
     }
 
     /**
@@ -146,8 +147,7 @@ export class FrameGraphRenderContext extends FrameGraphContext {
      */
     public clearAttachments(color: Nullable<IColor4Like>, attachments: number[], backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue = 0): void {
         this._applyRenderTarget();
-        this._engine.bindAttachments(attachments);
-        this._engine.clear(color, backBuffer, depth, stencil, stencilClearValue);
+        this._engine.clearAttachments(color, attachments, backBuffer, depth, stencil, stencilClearValue);
     }
 
     /**

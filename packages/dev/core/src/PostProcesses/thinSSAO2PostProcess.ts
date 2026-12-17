@@ -1,12 +1,12 @@
-import type { Nullable, Scene, EffectWrapperCreationOptions } from "core/index";
+import { type Nullable, type Scene, type EffectWrapperCreationOptions, type Effect } from "core/index";
 import { Constants } from "core/Engines/constants";
-import { EffectWrapper } from "core/Materials/effectRenderer";
+import { EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
-import { Vector2, Vector3 } from "core/Maths/math.vector";
-import { Camera } from "core/Cameras/camera";
+import { Matrix, Vector2, Vector3 } from "core/Maths/math.vector.pure";
+import { Camera } from "core/Cameras/camera.pure";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { RandomRange } from "core/Maths/math.scalar.functions";
-import { Texture } from "core/Materials/Textures/texture";
+import { Texture } from "core/Materials/Textures/texture.pure";
 
 /**
  * @internal
@@ -35,6 +35,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         "maxZ",
         "minZAspect",
         "depthProjection",
+        "normalWorldToView",
     ];
 
     public static readonly Samplers = ["randomSampler", "depthSampler", "normalSampler"];
@@ -99,6 +100,20 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
 
     private _epsilon: number = 0.02;
 
+    private _normalsInWorldSpace = false;
+
+    public set normalsInWorldSpace(value: boolean) {
+        if (this._normalsInWorldSpace === value) {
+            return;
+        }
+        this._normalsInWorldSpace = value;
+        this.updateEffect();
+    }
+
+    public get normalsInWorldSpace(): boolean {
+        return this._normalsInWorldSpace;
+    }
+
     public set epsilon(n: number) {
         this._epsilon = n;
         this.updateEffect();
@@ -107,13 +122,55 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         return this._epsilon;
     }
 
+    private _isEffectOrthographic = false;
+
+    // One reference per camera projection mode (perspective, orthographic), so that switching between a perspective and an
+    // orthographic camera reuses the effect already compiled for the other mode instead of releasing it on each switch.
+    // No initializer: the base constructor already calls updateEffect().
+    private _cameraModeEffects?: [Nullable<Effect>, Nullable<Effect>];
+
     public override updateEffect() {
+        this._isEffectOrthographic = this._isCameraOrthographic();
         super.updateEffect(this._getDefinesForSSAO());
+        this._keepEffectForCameraMode();
+    }
+
+    private _keepEffectForCameraMode() {
+        const effect = this._drawWrapper.effect;
+        const index = this._isEffectOrthographic ? 1 : 0;
+        this._cameraModeEffects ??= [null, null];
+        const keptEffect = this._cameraModeEffects[index];
+        if (keptEffect === effect) {
+            return;
+        }
+        if (effect) {
+            effect._refCount++;
+        }
+        this._cameraModeEffects[index] = effect;
+        keptEffect?.dispose();
+    }
+
+    private _releaseCameraModeEffects() {
+        this._cameraModeEffects?.[0]?.dispose();
+        this._cameraModeEffects?.[1]?.dispose();
+        this._cameraModeEffects = undefined;
+    }
+
+    /**
+     * Rebuilds the effect if the camera's projection mode differs from the one the current effect was built for.
+     * Does nothing without a camera.
+     */
+    public updateEffectForCameraMode() {
+        if (this.camera && this._isEffectOrthographic !== this._isCameraOrthographic()) {
+            this.updateEffect();
+        }
     }
 
     private _scene: Scene;
     private _randomTexture: Texture;
     private _sampleSphere: number[];
+    private readonly _normalWorldToViewMatrix = new Matrix();
+    private readonly _normalWorldToView = new Float32Array(9);
 
     constructor(name: string, scene: Scene, options?: EffectWrapperCreationOptions) {
         super({
@@ -180,12 +237,28 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
             effect.setFloat4("viewport", orthoLeft, orthoRight, orthoBottom, orthoTop);
         }
         effect.setMatrix("projection", projectionMatrix);
+        if (this._normalsInWorldSpace) {
+            camera.getViewMatrix().toNormalMatrix(this._normalWorldToViewMatrix);
+            const viewMatrix = this._normalWorldToViewMatrix.m;
+            const normalWorldToView = this._normalWorldToView;
+            normalWorldToView[0] = viewMatrix[0];
+            normalWorldToView[1] = viewMatrix[1];
+            normalWorldToView[2] = viewMatrix[2];
+            normalWorldToView[3] = viewMatrix[4];
+            normalWorldToView[4] = viewMatrix[5];
+            normalWorldToView[5] = viewMatrix[6];
+            normalWorldToView[6] = viewMatrix[8];
+            normalWorldToView[7] = viewMatrix[9];
+            normalWorldToView[8] = viewMatrix[10];
+            effect.setMatrix3x3("normalWorldToView", normalWorldToView);
+        }
 
         effect.setTexture("randomSampler", this._randomTexture);
     }
 
     public override dispose() {
         this._randomTexture.dispose();
+        this._releaseCameraModeEffects();
 
         super.dispose();
     }
@@ -195,7 +268,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
 
         const data = new Uint8Array(size * size * 4);
         const randVector = Vector2.Zero();
-        for (let index = 0; index < data.length; ) {
+        for (let index = 0; index < data.length;) {
             randVector.set(RandomRange(0, 1), RandomRange(0, 1)).normalize().scaleInPlace(255);
             data[index++] = Math.floor(randVector.x);
             data[index++] = Math.floor(randVector.y);
@@ -256,14 +329,21 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         return result;
     }
 
+    private _isCameraOrthographic() {
+        return this.camera?.mode === Camera.ORTHOGRAPHIC_CAMERA;
+    }
+
     private _getDefinesForSSAO() {
         const epsilon = this._epsilon ?? 0.02;
         const samples = this._samples ?? 8;
 
         let defines = `#define SSAO\n#define SAMPLES ${samples}\n#define EPSILON ${epsilon.toFixed(4)}`;
 
-        if (this.camera?.mode === Camera.ORTHOGRAPHIC_CAMERA) {
+        if (this._isCameraOrthographic()) {
             defines += `\n#define ORTHOGRAPHIC_CAMERA`;
+        }
+        if (this._normalsInWorldSpace) {
+            defines += `\n#define NORMAL_WORLDSPACE`;
         }
 
         return defines;

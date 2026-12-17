@@ -1,11 +1,11 @@
 /* eslint-disable jsdoc/require-jsdoc */
 /* eslint-disable babylonjs/available */
-import type { IHardwareTextureWrapper } from "../../Materials/Textures/hardwareTextureWrapper";
+import { type IHardwareTextureWrapper } from "../../Materials/Textures/hardwareTextureWrapper";
 import { ILog2 } from "../../Maths/math.scalar.functions";
-import type { Nullable } from "../../types";
+import { type Nullable } from "../../types";
 import * as WebGPUConstants from "./webgpuConstants";
 import { WebGPUTextureHelper } from "./webgpuTextureHelper";
-import type { WebGPUEngine } from "../webgpuEngine";
+import { type WebGPUEngine } from "../webgpuEngine";
 
 /** @internal */
 export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
@@ -36,6 +36,7 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
     // There can be multiple MSAA textures for a single WebGPU texture because different layers of a 2DArrayTexture / 3DTexture
     // or different faces of a cube texture can be bound to different render targets at the same time (in a multi RenderTargetWrapper)
     private _webgpuMSAATexture: GPUTexture[];
+    private _webgpuMSAARenderedDestination: Nullable<GPUTexture>[];
 
     public get underlyingResource(): Nullable<GPUTexture> {
         return this._webgpuTexture;
@@ -51,6 +52,26 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
         return this._webgpuMSAATexture[index];
     }
 
+    /** @internal */
+    public _hasMSAATexture(texture: GPUTexture, index = 0): boolean {
+        return this._webgpuMSAATexture[index] === texture;
+    }
+
+    /** @internal */
+    public _getExistingMSAATexture(index = 0): Nullable<GPUTexture> {
+        return this._webgpuMSAATexture[index] ?? null;
+    }
+
+    /** @internal */
+    public _setMSAARenderedDestination(destination: Nullable<GPUTexture>, index = 0): void {
+        this._webgpuMSAARenderedDestination[index] = destination;
+    }
+
+    /** @internal */
+    public _getMSAARenderedDestination(index = 0): Nullable<GPUTexture> {
+        return this._webgpuMSAARenderedDestination[index] ?? null;
+    }
+
     public releaseMSAATextures(): void {
         for (const texture of this._webgpuMSAATexture) {
             if (texture) {
@@ -58,6 +79,7 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
             }
         }
         this._webgpuMSAATexture.length = 0;
+        this._webgpuMSAARenderedDestination.length = 0;
     }
 
     public view: Nullable<GPUTextureView>;
@@ -69,18 +91,42 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
     public textureUsages = 0;
     public textureAdditionalUsages = 0;
 
+    /**
+     * Creates a hardware texture wrapper
+     * @param _engine the WebGPU engine
+     * @param existingTexture the GPU texture to wrap, if any
+     * @param _ownsTexture whether the wrapper destroys the GPU texture when it is released. A texture owned by someone else,
+     * such as an XR compositor, must not be destroyed by Babylon.
+     */
     constructor(
         private _engine: WebGPUEngine,
-        existingTexture: Nullable<GPUTexture> = null
+        existingTexture: Nullable<GPUTexture> = null,
+        private readonly _ownsTexture = true
     ) {
         this._webgpuTexture = existingTexture;
         this._webgpuMSAATexture = [];
+        this._webgpuMSAARenderedDestination = [];
         this.view = null;
         this.viewForWriting = null;
     }
 
+    public get isCompressed(): boolean {
+        return WebGPUTextureHelper.IsCompressedFormat(this.format);
+    }
+
+    public get mipLevelCount(): number | undefined {
+        return this._webgpuTexture?.mipLevelCount;
+    }
+
+    public get readPixelsInLinearSpace(): boolean {
+        return this.isCompressed && this.format.endsWith("-srgb");
+    }
+
     public set(hardwareTexture: GPUTexture): void {
         this._webgpuTexture = hardwareTexture;
+        this._webgpuMSAARenderedDestination.length = 0;
+        this._mipmapGenRenderPassDescr = [];
+        this._mipmapGenBindGroup = [];
     }
 
     public setUsage(_textureSource: number, generateMipMaps: boolean, is2DArray: boolean, isCube: boolean, is3D: boolean, width: number, height: number, depth: number): void {
@@ -106,7 +152,7 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
             }_${viewDimension}`,
             format,
             dimension: viewDimension,
-            mipLevelCount: generateMipMaps ? ILog2(Math.max(width, height)) + 1 : 1,
+            mipLevelCount: generateMipMaps ? ILog2(Math.max(width, height, is3D ? depth : 1)) + 1 : 1,
             baseArrayLayer: 0,
             baseMipLevel: 0,
             arrayLayerCount,
@@ -127,12 +173,15 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
     public reset(): void {
         this._webgpuTexture = null;
         this._webgpuMSAATexture.length = 0;
+        this._webgpuMSAARenderedDestination.length = 0;
         this.view = null;
         this.viewForWriting = null;
     }
 
     public release(): void {
-        this._webgpuTexture?.destroy();
+        if (this._ownsTexture) {
+            this._webgpuTexture?.destroy();
+        }
         this.releaseMSAATextures();
         this._copyInvertYTempTexture?.destroy();
         this.reset();
@@ -148,5 +197,6 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
         }
 
         this._webgpuMSAATexture[index] = this._engine._textureHelper.createMSAATexture(this._webgpuTexture, this.originalFormat, samples);
+        this._webgpuMSAARenderedDestination[index] = null;
     }
 }

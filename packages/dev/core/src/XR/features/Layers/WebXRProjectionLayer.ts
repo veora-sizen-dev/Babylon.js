@@ -1,8 +1,8 @@
-import type { WebXRSessionManager } from "core/XR/webXRSessionManager";
+import { type WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { WebXRCompositionLayerRenderTargetTextureProvider, WebXRCompositionLayerWrapper } from "./WebXRCompositionLayer";
-import type { Nullable } from "core/types";
-import type { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
-import type { Viewport } from "core/Maths/math.viewport";
+import { type Nullable } from "core/types";
+import { type RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { type Viewport } from "core/Maths/math.viewport";
 
 /**
  * Wraps xr projection layers.
@@ -12,7 +12,8 @@ export class WebXRProjectionLayerWrapper extends WebXRCompositionLayerWrapper {
     constructor(
         public override readonly layer: XRProjectionLayer,
         isMultiview: boolean,
-        xrGLBinding: XRWebGLBinding
+        xrGLBinding: XRWebGLBinding,
+        isTextureArray = isMultiview
     ) {
         super(
             () => layer.textureWidth,
@@ -22,6 +23,7 @@ export class WebXRProjectionLayerWrapper extends WebXRCompositionLayerWrapper {
             isMultiview,
             (sessionManager) => new WebXRProjectionLayerRenderTargetTextureProvider(sessionManager, xrGLBinding, this)
         );
+        this._isTextureArray = isTextureArray;
     }
 }
 

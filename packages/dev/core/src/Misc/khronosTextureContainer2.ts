@@ -1,14 +1,12 @@
 /* eslint-disable @typescript-eslint/naming-convention */
-import type { InternalTexture } from "../Materials/Textures/internalTexture";
-import type { AbstractEngine } from "../Engines/abstractEngine";
+import { type InternalTexture } from "../Materials/Textures/internalTexture";
+import { type AbstractEngine } from "../Engines/abstractEngine";
 import { Constants } from "../Engines/constants";
 import { AutoReleaseWorkerPool } from "./workerPool";
-import { Tools } from "./tools";
-import type { Nullable } from "../types";
-import type { ICompressedFormatCapabilities, IDecodedData, IKTX2DecoderOptions } from "core/Materials/Textures/ktx2decoderTypes";
-import { EngineFormat, TranscodeTarget } from "core/Materials/Textures/ktx2decoderTypes";
-import type { AllowedKeys } from "./khronosTextureContainer2Worker";
-import { applyConfig, initializeWebWorker, workerFunction } from "./khronosTextureContainer2Worker";
+import { Tools } from "./tools.pure";
+import { type Nullable } from "../types";
+import { type ICompressedFormatCapabilities, type IDecodedData, type IKTX2DecoderOptions, EngineFormat, TranscodeTarget } from "core/Materials/Textures/ktx2decoderTypes";
+import { type AllowedKeys, applyConfig, initializeWebWorker, workerFunction } from "./khronosTextureContainer2Worker";
 
 declare let KTX2DECODER: any;
 
@@ -347,7 +345,32 @@ export class KhronosTextureContainer2 {
     /**
      * @internal
      */
-    public async _uploadAsync(data: ArrayBufferView, internalTexture: InternalTexture, options?: IKTX2DecoderOptions & IDecodedData): Promise<void> {
+    public async _uploadAsync(data: ArrayBufferView, internalTexture: InternalTexture, options?: IKTX2DecoderOptions & IDecodedData, ownsData = false): Promise<void> {
+        const fromWorker = !!KhronosTextureContainer2._WorkerPoolPromise;
+        const decodedData = await this._decodeAsync(data, options, ownsData);
+        this._createTexture(decodedData, internalTexture, options);
+        if (fromWorker) {
+            // nothing else holds the levels a worker sent, and they are uploaded now: their memory is freed at once, not by a later GC
+            for (const mipmap of decodedData.mipmaps) {
+                const buffer = mipmap.data?.buffer as { detached?: boolean; transfer?: (newLength: number) => ArrayBuffer } | undefined;
+                if (buffer?.transfer && !buffer.detached) {
+                    buffer.transfer(0);
+                }
+            }
+        }
+    }
+
+    /**
+     * Decodes a KTX2 file and returns the decoded data, without uploading it to a texture.
+     * Kept separate from _uploadAsync so consumers that build their own texture (2D array textures, for eg)
+     * can reuse the worker pool, decoder module and url configuration handled here.
+     * @param data defines the KTX2 file content
+     * @param options defines the options to use when decoding
+     * @param transferData defines whether nothing else holds data, so a worker can get its buffer instead of a copy
+     * @returns a promise resolved with the decoded data
+     * @internal
+     */
+    public async _decodeAsync(data: ArrayBufferView, options?: IKTX2DecoderOptions, transferData = false): Promise<IDecodedData> {
         const caps = this._engine.getCaps();
 
         const compressedTexturesCaps: ICompressedFormatCapabilities = {
@@ -379,13 +402,7 @@ export class KhronosTextureContainer2 {
                                 // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
                                 reject({ message: message.data.msg });
                             } else {
-                                try {
-                                    this._createTexture(message.data.decodedData, internalTexture, options);
-                                    resolve();
-                                } catch (err) {
-                                    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-                                    reject({ message: err });
-                                }
+                                resolve(message.data.decodedData);
                             }
                             onComplete();
                         }
@@ -395,10 +412,16 @@ export class KhronosTextureContainer2 {
                     worker.addEventListener("message", onMessage);
                     worker.postMessage({ action: "setDefaultDecoderOptions", options: KhronosTextureContainer2.DefaultDecoderOptions._getKTX2DecoderOptions() });
 
-                    const dataCopy = new Uint8Array(data.byteLength);
-                    dataCopy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+                    // a buffer that holds only data is transferred; otherwise the worker gets a copy
+                    let workerData: Uint8Array;
+                    if (transferData && data.buffer instanceof ArrayBuffer && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
+                        workerData = new Uint8Array(data.buffer);
+                    } else {
+                        workerData = new Uint8Array(data.byteLength);
+                        workerData.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+                    }
 
-                    worker.postMessage({ action: "decode", data: dataCopy, caps: compressedTexturesCaps, options }, [dataCopy.buffer]);
+                    worker.postMessage({ action: "decode", data: workerData, caps: compressedTexturesCaps, options }, [workerData.buffer]);
                 });
             });
         } else if (KhronosTextureContainer2._DecoderModulePromise) {
@@ -408,11 +431,10 @@ export class KhronosTextureContainer2 {
             }
             return await new Promise((resolve, reject) => {
                 decoder
-                    .decode(data, caps)
+                    .decode(data, caps, options)
                     // eslint-disable-next-line github/no-then
-                    .then((data: IDecodedData) => {
-                        this._createTexture(data, internalTexture);
-                        resolve();
+                    .then((decodedData: IDecodedData) => {
+                        resolve(decodedData);
                     })
                     // eslint-disable-next-line github/no-then
                     .catch((reason: any) => {
@@ -426,6 +448,13 @@ export class KhronosTextureContainer2 {
     }
 
     protected _createTexture(data: IDecodedData, internalTexture: InternalTexture, options?: IKTX2DecoderOptions & IDecodedData): void {
+        // The decoder can now return array textures (one mipmap entry per layer per level), but this
+        // upload path is 2D only: it binds gl.TEXTURE_2D and walks mipmaps as if each entry were a
+        // distinct level. Fail loudly rather than silently uploading layer data as mip levels.
+        if ((data.layerCount ?? 1) > 1) {
+            throw new Error("KTX2 container - array textures are not supported by this texture loader.");
+        }
+
         const oglTexture2D = 3553; // gl.TEXTURE_2D
 
         this._engine._bindTextureDirectly(oglTexture2D, internalTexture);
@@ -485,6 +514,10 @@ export class KhronosTextureContainer2 {
                 this._engine._uploadCompressedDataToTextureDirectly(internalTexture, data.transcodedFormat, mipmap.width, mipmap.height, mipmap.data, 0, t);
             }
         }
+
+        // the uncompressed uploads above leave the size of the last level, the texture has the size of the first one
+        internalTexture.width = data.mipmaps[0].width;
+        internalTexture.height = data.mipmaps[0].height;
 
         internalTexture._extension = ".ktx2";
         internalTexture.isReady = true;

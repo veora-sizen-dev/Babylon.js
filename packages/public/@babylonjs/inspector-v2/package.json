@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/inspector",
-    "version": "8.55.3",
+    "version": "9.40.0",
     "main": "lib/index.js",
     "module": "lib/index.js",
     "esnext": "lib/index.js",
@@ -10,9 +10,17 @@
             "types": "./lib/index.d.ts",
             "default": "./lib/index.js"
         },
+        "./lite": {
+            "types": "./lib/lite/index.d.ts",
+            "default": "./lib/lite/index.js"
+        },
         "./package.json": "./package.json"
     },
+    "bin": {
+        "babylon-inspector": "./bin/inspector-cli.mjs"
+    },
     "files": [
+        "bin/**/*.mjs",
         "lib/**/*.js",
         "lib/**/*.d.ts",
         "lib/**/*.map",
@@ -21,36 +29,53 @@
     ],
     "scripts": {
         "build": "npm run clean && npm run bundle",
-        "clean": "rimraf lib && rimraf dist && rimraf *.tsbuildinfo -g",
-        "bundle": "npm run bundle:lib",
-        "bundle:lib": "rollup -c rollup.config.lib.mjs",
+        "clean": "rimraf lib && rimraf bin && rimraf dist && rimraf *.tsbuildinfo -g",
+        "bundle": "npm run bundle:lib && npm run bundle:cli",
+        "bundle:lib": "rollup -c rollup.config.lib.mjs && npm run bundle:declarations",
+        "bundle:declarations": "tsc -p tsconfig.build.dts.json && node scripts/declarations.mjs && build-tools -c tp --outDir ./lib --buildType es6 --basePackage @babylonjs/inspector --appendJS --localPackagePaths shared-ui-components=shared-ui-components",
+        "bundle:cli": "rollup -c rollup.config.cli.mjs",
         "pack": "npm run build && npm pack"
     },
     "peerDependencies": {
-        "@babylonjs/addons": "^8.0.0",
-        "@babylonjs/core": "^8.0.0",
-        "@babylonjs/gui": "^8.0.0",
-        "@babylonjs/gui-editor": "^8.0.0",
-        "@babylonjs/loaders": "^8.0.0",
-        "@babylonjs/materials": "^8.0.0",
-        "@babylonjs/serializers": "^8.0.0",
+        "@babylonjs/addons": "^9.0.0",
+        "@babylonjs/core": "^9.0.0",
+        "@babylonjs/gui": "^9.0.0",
+        "@babylonjs/gui-editor": "^9.0.0",
+        "@babylonjs/lite": "^1.40.2",
+        "@babylonjs/loaders": "^9.0.0",
+        "@babylonjs/materials": "^9.0.0",
+        "@babylonjs/node-editor": "^9.0.0",
+        "@babylonjs/node-geometry-editor": "^9.0.0",
+        "@babylonjs/node-particle-editor": "^9.0.0",
+        "@babylonjs/node-render-graph-editor": "^9.0.0",
+        "@babylonjs/serializers": "^9.0.0",
+        "@fluentui-contrib/react-resize-handle": "^0.8.4",
         "@fluentui-contrib/react-virtualizer": "^1.0.0",
+        "@fluentui/react-charts": "^9.3.27",
         "@fluentui/react-components": "^9.70.0",
         "@fluentui/react-icons": "^2.0.310",
+        "@fluentui/react-motion-components-preview": "^0.15.2",
+        "@fluentui/react-utilities": "^9.26.2",
         "react": ">=16.14.0 <20.0.0",
-        "react-dom": ">=16.14.0 <20.0.0",
-        "usehooks-ts": "^3.1.1"
+        "react-dom": ">=16.14.0 <20.0.0"
+    },
+    "peerDependenciesMeta": {
+        "@babylonjs/lite": {
+            "optional": true
+        }
     },
     "devDependencies": {
+        "@babylonjs/lite": "1.43.1",
         "@dev/build-tools": "^1.0.0",
         "@dev/inspector": "1.0.0",
-        "@rollup/plugin-alias": "^5.1.0",
-        "@rollup/plugin-commonjs": "^26.0.1",
-        "@rollup/plugin-node-resolve": "^15.2.3",
-        "@rollup/plugin-typescript": "^11.1.6",
-        "chalk": "^5.3.0",
-        "rollup": "^4.59.0",
-        "rollup-plugin-dts": "^6.1.1"
+        "@rollup/plugin-alias": "^6.1.0",
+        "@rollup/plugin-commonjs": "^29.1.0",
+        "@rollup/plugin-node-resolve": "^16.0.3",
+        "@rollup/plugin-typescript": "^12.3.1",
+        "@types/ws": "^8.18.2",
+        "rollup": "^4.70.0",
+        "rollup-plugin-dts": "^6.5.1",
+        "ws": "^8.23.1"
     },
     "keywords": [
         "3D",

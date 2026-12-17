@@ -1,4 +1,4 @@
-import type { FilesInput, IDisposable, Nullable, Scene, Vector3 } from "core/index";
+import { type FilesInput, type IDisposable, type Nullable, type Scene, type Vector3 } from "core/index";
 import { Observable } from "core/Misc/observable";
 
 type InspectorV2Module = typeof import("inspector/legacy/legacy") & typeof import("inspector/index");
@@ -22,6 +22,7 @@ export class GlobalState {
 
     public assetUrl?: string;
     public autoRotate = false;
+    public cameraIndex?: number;
     public cameraPosition?: Vector3;
     public skybox = true;
     public toneMapping?: number;

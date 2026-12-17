@@ -1,17 +1,18 @@
 # =============================================================================
-# CD-Tools Pipeline (Definition ID: 16)
+# CD-Tools Pipeline (Definition ID: 49, "Tools CD")
 # Converted from Azure DevOps Classic Pipeline
 #
 # Builds and deploys all tools (Playground, Sandbox, NME, NGE, NRGE,
-# GUI Editor, NPE) to production storage after a successful publish.
+# GUI Editor, NPE, FGE, SFE) to production storage after a stable release is
+# deployed to the CDN.
 #
 # Triggers:
 #   - Schedule: midnight PST on Tue/Wed/Fri/Sat (daysToBuild: 22)
-#   - Build completion from Publish pipeline (ID: 15)
+#   - Completion of the CDN deploy pipeline (cd-cdn-deploy.yml)
 #
-# Secret variables (configure in pipeline UI):
-#   - BASIC_AUTH
-#   - DEPLOYMENT_SERVER
+# Variable groups:
+#   - BabylonJS-CI-Infrastructure
+#   - BabylonJS-Deployment (DEPLOY_TOKEN, DEPLOYMENT_SERVER)
 # =============================================================================
 
 trigger: none
@@ -31,15 +32,20 @@ schedules:
 
 resources:
     pipelines:
-        - pipeline: publishPipeline
-          source: "Publish pipeline" # Update with actual pipeline name
+        # Must match the ADO definition name of cd-cdn-deploy.yml exactly.
+        # Tag-triggered deploy runs have the source branch refs/tags/<version>;
+        # manual reruns usually run from master.
+        - pipeline: cdnDeployPipeline
+          source: "CDN deploy pipeline"
           trigger:
               branches:
                   include:
                       - master
+                      - refs/tags/*
 
 variables:
     - group: BabylonJS-CI-Infrastructure
+    - group: BabylonJS-Deployment
 
 pool:
     vmImage: ubuntu-latest
@@ -48,28 +54,27 @@ jobs:
     - job: BuildTools
       displayName: "Build tools"
       steps:
-          - checkout: self
-            clean: true
-            fetchDepth: 1
-            fetchTags: true
+          - template: templates/checkout-with-tag-override.yml
+            parameters:
+                fetchTags: true
 
-          - task: NodeTool@0
-            displayName: "Use Node 22.4.1"
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
             inputs:
-                versionSpec: "22.4.1"
+                version: "24.x"
 
           - task: Npm@1
-            displayName: "npm install"
+            displayName: "npm ci"
             retryCountOnTaskFailure: 2
             inputs:
-                command: install
+                command: custom
+                customCommand: "ci"
 
-          # DISABLED in classic pipeline:
-          # - task: Npm@1
-          #   displayName: 'npm update-version (for smart filters)'
-          #   inputs:
-          #     command: custom
-          #     customCommand: 'run update-version -w @dev/smart-filters'
+          - task: Npm@1
+            displayName: "update smart filters version"
+            inputs:
+                command: custom
+                customCommand: "run update-version -w @dev/smart-filters"
 
           - task: Npm@1
             displayName: "build dev"
@@ -77,12 +82,11 @@ jobs:
                 command: custom
                 customCommand: "run build:dev"
 
-          # DISABLED in classic pipeline:
-          # - task: Npm@1
-          #   displayName: 'build smart filters core'
-          #   inputs:
-          #     command: custom
-          #     customCommand: 'run build:source:smart-filters'
+          - task: Npm@1
+            displayName: "build smart filters"
+            inputs:
+                command: custom
+                customCommand: "run build:source:smart-filters"
 
           - task: Npm@1
             displayName: "build playground"
@@ -126,12 +130,17 @@ jobs:
                 command: custom
                 customCommand: "run build:deployment -w @tools/node-particle-editor"
 
-          # DISABLED in classic pipeline:
-          # - task: Npm@1
-          #   displayName: 'build smart filters editor'
-          #   inputs:
-          #     command: custom
-          #     customCommand: 'run build:deployment -w @tools/smart-filters-editor'
+          - task: Npm@1
+            displayName: "build flow graph editor"
+            inputs:
+                command: custom
+                customCommand: "run build:deployment -w @tools/flow-graph-editor"
+
+          - task: Npm@1
+            displayName: "build smart filters editor"
+            inputs:
+                command: custom
+                customCommand: "run build:deployment -w @tools/smart-filters-editor"
 
           - template: templates/deploy-tool.yml
             parameters:
@@ -196,7 +205,25 @@ jobs:
                 purgeEndpoint: "$(CDN_ENDPOINT_NPE)"
                 purgeProfile: "$(CDN_PROFILE_TOOLS)"
 
-          # DISABLED in classic pipeline:
+          - template: templates/deploy-tool.yml
+            parameters:
+                toolPackageDir: "packages/tools/flowGraphEditor"
+                deployPath: "flowGraphEditor"
+                storageAccount: "$(TOOLS_STORAGE_ACCOUNT)"
+                displayName: "FGE deployment"
+                purgeEndpoint: "$(CDN_ENDPOINT_FGE)"
+                purgeProfile: "$(CDN_PROFILE_TOOLS)"
+
+          - template: templates/deploy-tool.yml
+            parameters:
+                toolPackageDir: "packages/tools/smartFiltersEditor"
+                deployPath: "smartFiltersEditor"
+                storageAccount: "$(TOOLS_STORAGE_ACCOUNT)"
+                displayName: "SFE deployment"
+                purgeEndpoint: "$(CDN_ENDPOINT_SFE)"
+                purgeProfile: "$(CDN_PROFILE_TOOLS)"
+
+          # Legacy classic pipeline deployment (superseded by the template above):
           # - script: |
           #     # sfe
           #     cd packages/tools/smartFiltersEditor/dist
@@ -208,18 +235,18 @@ jobs:
           #
           #     curl $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
           #       -H "Content-Type: multipart/form-data" \
-          #       -H "Authorization: $(BASIC_AUTH)" \
+          #       -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
           #       -F "path=smartFiltersEditor" \
           #       -F "storageAccount=$(TOOLS_STORAGE_ACCOUNT)" \
           #       -F "zip=@dist.zip"
           #     curl $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
           #       -H "Content-Type: multipart/form-data" \
-          #       -H "Authorization: $(BASIC_AUTH)" \
+          #       -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
           #       -F "path=smartFiltersEditor" \
           #       -F "storageAccount=$(TOOLS_STORAGE_ACCOUNT)" \
           #       -F "zip=@public.zip"
           #
-          #     curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_PURGE)?endpoint=$(CDN_ENDPOINT_SFE)&profileName=$(CDN_PROFILE_TOOLS)&wait=true" -i -H "Authorization: $(BASIC_AUTH)"
+          #     curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_PURGE)?endpoint=$(CDN_ENDPOINT_SFE)&profileName=$(CDN_PROFILE_TOOLS)&wait=true" -i -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
           #   displayName: 'SFE deployment'
 
           # DISABLED in classic pipeline - Azure CLI upload and purge steps:

@@ -1,11 +1,11 @@
-import type { Nullable } from "../../../types";
+import { type Nullable } from "../../../types";
 import { SphericalPolynomial } from "../../../Maths/sphericalPolynomial";
-import type { InternalTexture } from "../../../Materials/Textures/internalTexture";
-import type { IInternalTextureLoader } from "./internalTextureLoader";
-import type { DDSInfo } from "../../../Misc/dds";
-import { DDSTools } from "../../../Misc/dds";
+import { type InternalTexture } from "../../../Materials/Textures/internalTexture";
+import { type IInternalTextureLoader } from "./internalTextureLoader";
+import { type DDSInfo, DDSTools } from "../../../Misc/dds.pure";
+import { RegisterBaseTexturePolynomial } from "../baseTexture.polynomial.pure";
 
-import type { Engine } from "core/Engines/engine";
+import { type Engine } from "core/Engines/engine";
 
 /**
  * Implementation of the DDS Texture Loader.
@@ -26,6 +26,8 @@ export class _DDSTextureLoader implements IInternalTextureLoader {
      * @param onLoad defines the callback to trigger once the texture is ready
      */
     public loadCubeData(imgs: ArrayBufferView | ArrayBufferView[], texture: InternalTexture, createPolynomials: boolean, onLoad: Nullable<(data?: any) => void>): void {
+        RegisterBaseTexturePolynomial();
+
         const engine = texture.getEngine() as Engine;
         let info: DDSInfo | undefined;
         let loadMipmap: boolean = false;
@@ -72,6 +74,11 @@ export class _DDSTextureLoader implements IInternalTextureLoader {
             } else {
                 maxLevel = info.mipmapCount - 1;
             }
+        }
+        if (info?.sphericalPolynomial) {
+            texture._sphericalPolynomial = info.sphericalPolynomial;
+        } else if (!createPolynomials && texture._isPrefiltered) {
+            texture._sphericalPolynomial = texture._sphericalPolynomial ?? new SphericalPolynomial();
         }
         engine._setCubeMapTextureParams(texture, loadMipmap, maxLevel);
         texture.isReady = true;

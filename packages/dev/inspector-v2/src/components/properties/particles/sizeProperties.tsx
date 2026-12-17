@@ -1,16 +1,16 @@
-import type { FactorGradient } from "core/Misc";
-import type { GPUParticleSystem } from "core/Particles/gpuParticleSystem";
-import type { FunctionComponent } from "react";
+import { type FactorGradient } from "core/Misc";
+import { type GPUParticleSystem } from "core/Particles/gpuParticleSystem";
+import { type FunctionComponent, useCallback } from "react";
 
 import { makeStyles, Subtitle2, tokens } from "@fluentui/react-components";
 import { ParticleSystem } from "core/Particles/particleSystem";
-import { useCallback } from "react";
 
 import { NumberInputPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/inputPropertyLine";
 import { ButtonLine } from "shared-ui-components/fluent/hoc/buttonLine";
 import { FactorGradientList } from "shared-ui-components/fluent/hoc/gradientList";
 import { BoundProperty } from "../boundProperty";
 import { useObservableArray } from "../../../hooks/useObservableArray";
+import { SortAndRefreshParticleGradients } from "./particleGradientUtils";
 
 const useStyles = makeStyles({
     subsection: {
@@ -88,7 +88,7 @@ export const ParticleSystemSizeProperties: FunctionComponent<{ particleSystem: P
                             system.forceRefreshGradients();
                         }}
                         onChange={(_gradient: FactorGradient) => {
-                            system.forceRefreshGradients();
+                            SortAndRefreshParticleGradients(system, system.getStartSizeGradients());
                         }}
                     />
                 </>
@@ -123,7 +123,7 @@ export const ParticleSystemSizeProperties: FunctionComponent<{ particleSystem: P
                             system.forceRefreshGradients();
                         }}
                         onChange={(_gradient: FactorGradient) => {
-                            system.forceRefreshGradients();
+                            SortAndRefreshParticleGradients(system, system.getSizeGradients());
                         }}
                     />
                 </>

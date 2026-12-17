@@ -1,20 +1,16 @@
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api";
-import type { TemplateItem } from "./templatesService";
+import { type TemplateItem } from "./templatesService";
 
 /**
  *
  */
 export class CompletionService {
     private _disposable: monaco.IDisposable | null = null;
-    private _langId(lang: "JS" | "TS"): "javascript" | "typescript" {
-        return lang === "JS" ? "javascript" : "typescript";
-    }
 
-    register(lang: "JS" | "TS", templates: TemplateItem[]) {
+    register(languages: monaco.languages.LanguageSelector, templates: TemplateItem[]) {
         this._disposable?.dispose();
-        const language = this._langId(lang);
 
-        this._disposable = monaco.languages.registerCompletionItemProvider(language, {
+        this._disposable = monaco.languages.registerCompletionItemProvider(languages, {
             // triggerCharacters: [".", '"', "'", "/", "@"],
             // eslint-disable-next-line
             provideCompletionItems: async (model, position, context) => {

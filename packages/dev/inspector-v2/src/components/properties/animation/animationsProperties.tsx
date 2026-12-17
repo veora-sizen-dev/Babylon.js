@@ -1,6 +1,5 @@
-import type { FunctionComponent } from "react";
+import { type FunctionComponent, useCallback, useRef } from "react";
 
-import { useCallback, useRef } from "react";
 import { Badge } from "@fluentui/react-components";
 
 import { PropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/propertyLine";
@@ -8,18 +7,24 @@ import { TextPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/
 import { ButtonLine } from "shared-ui-components/fluent/hoc/buttonLine";
 import { MessageBar } from "shared-ui-components/fluent/primitives/messageBar";
 import { Collapse } from "shared-ui-components/fluent/primitives/collapse";
-import { useObservableState } from "../../../hooks/observableHooks";
+import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 import { NumberInputPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/inputPropertyLine";
 import { SyncedSliderPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/syncedSliderPropertyLine";
 import { SwitchPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/switchPropertyLine";
-import type { AnimationRange } from "core/Animations/animationRange";
-import type { Nullable } from "core/types";
-import type { IAnimatable } from "core/Animations/animatable.interface";
-import type { Scene } from "core/scene";
+import { type AnimationRange } from "core/Animations/animationRange";
+import { type Nullable } from "core/types";
+import { type IAnimatable } from "core/Animations/animatable.interface";
+import { type Scene } from "core/scene";
 import { AnimationPropertiesOverride } from "core/Animations/animationPropertiesOverride";
+
+// Registers the Scene animation prototype methods (getAllAnimatablesByTarget, beginAnimation, stopAnimation) used by this component.
+// Without this side-effect import they remain missing-side-effect stubs (returning undefined) and getAllAnimatablesByTarget().length throws on first render.
+import "core/Animations/animatable";
+
 import { useProperty } from "../../../hooks/compoundPropertyHooks";
 import { BoundProperty } from "../boundProperty";
 import { CurveEditorButton } from "../../curveEditor/curveEditorButton";
+import { GetChildAnimations } from "../../curveEditor/animatableAnimations";
 
 export interface IAnimationRangeContainer {
     getAnimationRanges(): Nullable<AnimationRange>[];
@@ -41,10 +46,8 @@ export const AnimationsProperties: FunctionComponent<{ scene: Scene; entity: Par
 
     // Track animations array changes via property interception
     const trackedAnimations = useProperty(entity as IAnimatable, "animations");
-    const animations = trackedAnimations ?? [];
     const ranges = entity.getAnimationRanges?.()?.filter((range) => !!range) ?? [];
-    const childAnimatablesAnimations = entity.getAnimatables?.().flatMap((animatable) => animatable.animations ?? []) ?? [];
-    animations.concat(childAnimatablesAnimations);
+    const animations = (trackedAnimations ?? []).concat(GetChildAnimations(entity));
 
     const lastFrom = useRef(0);
     const lastTo = useRef(0);

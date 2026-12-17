@@ -1,13 +1,12 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
-import type { Nullable } from "../../types";
+import { type Nullable } from "../../types";
 import { serialize } from "../../Misc/decorators";
-import type { EventState, Observer } from "../../Misc/observable";
-import { Tools } from "../../Misc/tools";
-import type { Camera } from "../../Cameras/camera";
-import type { ICameraInput } from "../../Cameras/cameraInputsManager";
-import type { PointerInfo, PointerTouch } from "../../Events/pointerEvents";
-import { PointerEventTypes } from "../../Events/pointerEvents";
-import type { IPointerEvent } from "../../Events/deviceInputEvents";
+import { type EventState, type Observer } from "../../Misc/observable";
+import { Tools } from "../../Misc/tools.pure";
+import { type Camera } from "../../Cameras/camera";
+import { type ICameraInput } from "../../Cameras/cameraInputsManager";
+import { type PointerInfo, type PointerTouch, PointerEventTypes } from "../../Events/pointerEvents";
+import { type IPointerEvent } from "../../Events/deviceInputEvents";
 
 /**
  * Base class for Camera Pointer Inputs.
@@ -136,7 +135,7 @@ export abstract class BaseCameraPointersInput implements ICameraInput<Camera> {
                     }
                 }
             } else if (p.type === PointerEventTypes.POINTERDOUBLETAP) {
-                this.onDoubleTap(evt.pointerType);
+                this.onDoubleTap(evt.pointerType, evt);
             } else if (p.type === PointerEventTypes.POINTERUP && (this._currentMousePointerIdDown === evt.pointerId || isTouch)) {
                 try {
                     srcElement?.releasePointerCapture(evt.pointerId);
@@ -305,9 +304,10 @@ export abstract class BaseCameraPointersInput implements ICameraInput<Camera> {
      * Called on pointer POINTERDOUBLETAP event.
      * Override this method to provide functionality on POINTERDOUBLETAP event.
      * @param type type of event
+     * @param evt the pointer event that triggered the double tap (carries button / buttons state)
      */
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    public onDoubleTap(type: string) {}
+    public onDoubleTap(type: string, evt?: IPointerEvent) {}
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     /**

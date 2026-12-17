@@ -1,6 +1,5 @@
 /* eslint-disable @typescript-eslint/no-restricted-imports */
 export * from "./abstractMesh";
-import "./abstractMesh.decalMap";
 export * from "./abstractMesh.hotSpot";
 export * from "./Compression/index";
 export * from "./csg";
@@ -12,6 +11,7 @@ export * from "./trailMesh";
 export * from "./instancedMesh";
 export * from "./linesMesh";
 export * from "./mesh";
+export * from "./meshBlendingTag";
 export * from "./mesh.vertexData";
 export * from "./meshBuilder";
 export * from "./meshSimplification";
@@ -34,10 +34,14 @@ export * from "./GreasedLine/greasedLineBaseMesh";
 export * from "./csg2";
 export * from "./mesh.vertexData.functions";
 export * from "./mesh.vertexData.subdivide";
-import "./thinInstanceMesh";
 export * from "./thinInstanceMesh";
 export * from "./Node/index";
+export * from "./GaussianSplatting/gaussianSplattingMeshBase";
 export * from "./GaussianSplatting/gaussianSplattingMesh";
+export * from "./GaussianSplatting/gaussianSplattingCompoundMesh";
+export * from "./GaussianSplatting/gaussianSplattingDebugger";
+export * from "./GaussianSplatting/gaussianPointSplattingRenderer";
+export * from "./GaussianSplatting/gaussianSplattingGpuSorter";
 
 // LineMesh
 export * from "../Shaders/color.fragment";
@@ -58,3 +62,6 @@ export * from "../ShadersWGSL/meshUVSpaceRendererMasker.vertex";
 export * from "../ShadersWGSL/meshUVSpaceRendererMasker.fragment";
 export * from "../ShadersWGSL/meshUVSpaceRendererFinaliser.fragment";
 export * from "../ShadersWGSL/meshUVSpaceRendererFinaliser.vertex";
+
+import "./abstractMesh.decalMap";
+import "./thinInstanceMesh";

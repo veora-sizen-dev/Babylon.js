@@ -4,6 +4,7 @@ const fs = require("fs");
 const glob = require("glob");
 const generateChangelog = require("./generateChangelog");
 const { runCommand, getCurrentVersion } = require("./versionUtils");
+const { synchronizeMcpRegistryVersions } = require("./updateMcpRegistryVersions");
 
 const branchName = process.argv[2];
 
@@ -13,11 +14,11 @@ const baseDirectory = path.resolve(".");
 
 const updateEngineVersion = async (version) => {
     // get thinEngine.ts
-    const abstractEngineFile = path.join(baseDirectory, "packages", "dev", "core", "src", "Engines", "abstractEngine.ts");
+    const abstractEngineFile = path.join(baseDirectory, "packages", "dev", "core", "src", "Engines", "abstractEngine.pure.ts");
     const abstractEngineData = fs.readFileSync(abstractEngineFile, "utf-8");
     const array = /"babylonjs@(.*)"/.exec(abstractEngineData);
     if (!array) {
-        throw new Error("Could not find babylonjs version in abstractEngine.ts");
+        throw new Error("Could not find babylonjs version in abstractEngine.pure.ts");
     }
 
     const regexp = new RegExp(array[1] + '"', "g");
@@ -27,29 +28,27 @@ const updateEngineVersion = async (version) => {
 
 const updateCdnVersion = (version) => {
     // Update Tools._CdnVersion in core so CDN URLs are versioned at runtime
-    const toolsFile = path.join(baseDirectory, "packages", "dev", "core", "src", "Misc", "tools.ts");
+    const toolsFile = path.join(baseDirectory, "packages", "dev", "core", "src", "Misc", "tools.pure.ts");
     const toolsData = fs.readFileSync(toolsFile, "utf-8");
     const newToolsData = toolsData.replace(/static _CdnVersion = "(.*)"/, `static _CdnVersion = "${version}"`);
     if (newToolsData === toolsData) {
-        console.warn("Warning: Could not find Tools._CdnVersion to update");
-    } else {
-        fs.writeFileSync(toolsFile, newToolsData);
-        console.log(`Updated Tools._CdnVersion to "${version}"`);
+        throw new Error("Could not find Tools._CdnVersion to update");
     }
+    fs.writeFileSync(toolsFile, newToolsData);
+    console.log(`Updated Tools._CdnVersion to "${version}"`);
 
     // Update Transcoder.CdnVersion in ktx2Decoder so CDN URLs are versioned at runtime
     const transcoderFile = path.join(baseDirectory, "packages", "tools", "ktx2Decoder", "src", "transcoder.ts");
     const transcoderData = fs.readFileSync(transcoderFile, "utf-8");
     const newTranscoderData = transcoderData.replace(/static CdnVersion = "(.*)"/, `static CdnVersion = "${version}"`);
     if (newTranscoderData === transcoderData) {
-        console.warn("Warning: Could not find Transcoder.CdnVersion to update");
-    } else {
-        fs.writeFileSync(transcoderFile, newTranscoderData);
-        console.log(`Updated Transcoder.CdnVersion to "${version}"`);
+        throw new Error("Could not find Transcoder.CdnVersion to update");
     }
+    fs.writeFileSync(transcoderFile, newTranscoderData);
+    console.log(`Updated Transcoder.CdnVersion to "${version}"`);
 };
 
-const updateSinceTag = (version) => {
+const updateSinceTag = async (version) => {
     // get all typescript files in the dev folder
     const files = glob.globSync(path.join(baseDirectory, "packages", "dev", "**", "*.ts").replace(/\\/g, "/"));
     files.forEach((file) => {
@@ -69,18 +68,25 @@ const updateSinceTag = (version) => {
                 fs.writeFileSync(file, newData);
             }
         } catch (e) {
-            console.log("updateSinceTag error", e);
+            throw new Error(`Could not update @since tags in ${file}`, { cause: e });
         }
     });
     // run formatter to make sure the package.json files are formatted
-    runCommand("npx prettier --write packages/public/**/package.json");
+    await runCommand("npx prettier --write packages/public/**/package.json");
 };
+
+// Babylon-scoped packages that are versioned independently from the monorepo and must NOT be bumped
+// to the monorepo version. These are published from separate repositories on their own release cadence.
+const externalBabylonPackages = new Set(["@babylonjs/lite"]);
 
 // Update the babylon dependencies array (dep, dev, peer...) in place to the new version
 const updateDependencies = (version, dependencies) => {
     let changed = false;
     if (dependencies) {
         Object.keys(dependencies).forEach((dependency) => {
+            if (externalBabylonPackages.has(dependency)) {
+                return;
+            }
             if (dependency.startsWith("babylonjs") || dependency.startsWith("@babylonjs")) {
                 // Cheap targetted way for now to update when needed
                 const currentVersion = dependencies[dependency];
@@ -130,7 +136,7 @@ const updatePeerDependencies = (version) => {
                 fs.writeFileSync(file, JSON.stringify(packageJson, null, 4));
             }
         } catch (e) {
-            console.log("updatePeerDependencies error", e);
+            throw new Error(`Could not update peer dependencies in ${file}`, { cause: e });
         }
     });
 };
@@ -139,27 +145,32 @@ const updatePackages = (version) => {
     // get all package.json files in the public folder
     const files = glob.globSync(path.join(baseDirectory, "packages", "public", "**", "package.json").replace(/\\/g, "/"));
     files.forEach((file) => {
+        if (file.indexOf("node_modules") !== -1) {
+            return;
+        }
         try {
             // get the package.json as js objects
             const data = fs.readFileSync(file, "utf-8").replace(/\r/gm, "");
             const packageJson = JSON.parse(data);
 
             const name = packageJson.name;
-            if (name.startsWith("babylonjs") || name.startsWith("@babylonjs")) {
+            if (name === undefined) {
+                return;
+            }
+            if (name.startsWith("babylonjs") || name.startsWith("@babylonjs") || name.startsWith("create-babylonjs")) {
                 // if not private bump the revision.
                 packageJson.version = version;
+                console.log(`Updating Babylon package json version in ${file} to ${version}`);
             }
 
             // And lets update the devDependencies/dependencies
             updateDependencies(version, packageJson.devDependencies);
             updateDependencies(version, packageJson.dependencies);
 
-            console.log(`Updating Babylon package json version in ${file} to ${version}`);
-
             // write file
             fs.writeFileSync(file, JSON.stringify(packageJson, null, 4));
         } catch (e) {
-            console.log("updatePackages error", e);
+            throw new Error(`Could not update package metadata in ${file}`, { cause: e });
         }
     });
 };
@@ -186,6 +197,8 @@ async function main() {
 
     // update package.json
     updatePackages(version);
+    // update MCP registry manifests from their adjacent, newly versioned package.json files
+    synchronizeMcpRegistryVersions(baseDirectory);
     // update engine version
     await updateEngineVersion(version);
     // update CDN version in Tools and ktx2Decoder
@@ -198,7 +211,7 @@ async function main() {
         console.log("Release notes written to .build/release-notes.md");
     }
     // update since tags
-    updateSinceTag(version);
+    await updateSinceTag(version);
     // if major, update peer dependencies
     if (config.versionDefinition === "major") {
         updatePeerDependencies(`^${version}`);
@@ -208,5 +221,8 @@ if (!branchName) {
     console.log("Please provide a branch name");
     process.exit(1);
 } else {
-    main();
+    main().catch((error) => {
+        console.error(error);
+        process.exitCode = 1;
+    });
 }

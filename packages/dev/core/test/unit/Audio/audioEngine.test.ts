@@ -1,15 +1,15 @@
 /**
- * @jest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { AudioEngine } from "core/Audio";
 import { AbstractEngine, NullEngine } from "core/Engines";
 import { Scene } from "core/scene";
 import { Sound } from "core/Audio/sound";
+import { _WebAudioEngine, type IWebAudioEngineOptions } from "../../../src/AudioV2/webAudio/webAudioEngine";
 
-import type { AudioContextMock } from "./helpers/mockedAudioObjects";
+import { type AudioContextMock, MockedAudioObjects } from "./helpers/mockedAudioObjects";
 
-import { MockedAudioObjects } from "./helpers/mockedAudioObjects";
 import { AudioTestSamples } from "./helpers/audioTestSamples";
 import { AudioTestHelper } from "./helpers/audioTestHelper";
 
@@ -67,7 +67,7 @@ describe("AudioEngine", () => {
     });
 
     it("should not show mute button until a sound plays when browser requires user interaction", () => {
-        jest.useFakeTimers();
+        vi.useFakeTimers();
 
         const audioEngine = createAudioEngine("suspended");
         (audioEngine._v2._audioContext as unknown as AudioContextMock).requireUserInteraction = true;
@@ -84,7 +84,7 @@ describe("AudioEngine", () => {
     });
 
     it("should not show mute button when sound plays and browser does not require user interaction", () => {
-        jest.useFakeTimers();
+        vi.useFakeTimers();
 
         const audioEngine = createAudioEngine("running");
 
@@ -97,5 +97,31 @@ describe("AudioEngine", () => {
         AudioTestHelper.WaitForAudioContextSuspendedDoubleCheck();
 
         expect((audioEngine._v2 as any)._unmuteUI._button.style.display).toBe("none");
+    });
+
+    it("does not create silent HTML audio when the iOS ringer switch workaround is disabled", async () => {
+        const options: Partial<IWebAudioEngineOptions> = {
+            audioContext: new AudioContext(),
+            disableDefaultUI: true,
+            disableIOSRingerSwitchWorkaround: true,
+        };
+        const audioEngine = new _WebAudioEngine(options);
+        await audioEngine._initAsync(options);
+
+        const createElementSpy = vi.spyOn(document, "createElement");
+        const userGesturePromise = new Promise<void>((resolve) => {
+            audioEngine.userGestureObservable.addOnce(resolve);
+        });
+
+        try {
+            document.dispatchEvent(new MouseEvent("click"));
+            await userGesturePromise;
+
+            expect(createElementSpy).not.toHaveBeenCalledWith("audio");
+        } finally {
+            createElementSpy.mockRestore();
+            audioEngine.dispose();
+            createAudioEngine("running");
+        }
     });
 });

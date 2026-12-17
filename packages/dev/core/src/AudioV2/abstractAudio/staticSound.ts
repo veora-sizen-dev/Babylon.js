@@ -1,11 +1,10 @@
-import type { Nullable } from "../../types";
+import { type Nullable } from "../../types";
 import { SoundState } from "../soundState";
-import type { IAbstractSoundOptions, IAbstractSoundPlayOptions, IAbstractSoundStoredOptions } from "./abstractSound";
-import { AbstractSound } from "./abstractSound";
-import type { PrimaryAudioBus } from "./audioBus";
-import type { AudioEngineV2 } from "./audioEngineV2";
-import type { IStaticSoundBufferOptions, StaticSoundBuffer } from "./staticSoundBuffer";
-import type { _StaticSoundInstance } from "./staticSoundInstance";
+import { type IAbstractSoundOptions, type IAbstractSoundPlayOptions, type IAbstractSoundStoredOptions, AbstractSound } from "./abstractSound";
+import { type PrimaryAudioBus } from "./audioBus";
+import { type AudioEngineV2 } from "./audioEngineV2";
+import { type IStaticSoundBufferOptions, type StaticSoundBuffer } from "./staticSoundBuffer";
+import { type _StaticSoundInstance } from "./staticSoundInstance";
 
 /** @internal */
 export interface IStaticSoundOptionsBase {
@@ -140,6 +139,11 @@ export abstract class StaticSound extends AbstractSound {
 
     public set loopStart(value: number) {
         this._options.loopStart = value;
+
+        const it = this._instances.values();
+        for (let instance = it.next(); !instance.done; instance = it.next()) {
+            instance.value.loopStart = value;
+        }
     }
 
     /**
@@ -152,6 +156,11 @@ export abstract class StaticSound extends AbstractSound {
 
     public set loopEnd(value: number) {
         this._options.loopEnd = value;
+
+        const it = this._instances.values();
+        for (let instance = it.next(); !instance.done; instance = it.next()) {
+            instance.value.loopEnd = value;
+        }
     }
 
     /**
@@ -201,7 +210,7 @@ export abstract class StaticSound extends AbstractSound {
      */
     public play(options: Partial<IStaticSoundPlayOptions> = {}): void {
         if (this.state === SoundState.Paused) {
-            this.resume();
+            this.resume(options);
             return;
         }
 
@@ -219,6 +228,15 @@ export abstract class StaticSound extends AbstractSound {
         this._afterPlay(instance);
 
         this._stopExcessInstances();
+    }
+
+    /**
+     * Resumes the sound.
+     * - Only options explicitly set here override the paused instance's current options; unset options keep their paused values so playback continues from where it was paused.
+     * @param options The options to use when resuming the sound.
+     */
+    public override resume(options?: Partial<IStaticSoundPlayOptions>): void {
+        super.resume(options);
     }
 
     /**

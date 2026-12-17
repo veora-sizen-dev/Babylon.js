@@ -1,8 +1,108 @@
 import * as path from "path";
 import * as fs from "fs";
 
-import { test, expect, Page } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
+import { FetchSnippet, ParseSnippetResponse, CreateTypeScriptTranspiler, PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
+import * as ts from "typescript";
+
+// Reusable TypeScript transpiler for TS→JS conversion on the Node side
+const tsTranspile = CreateTypeScriptTranspiler(ts);
+
+type ScreenshotOptions = { threshold: number; maxDiffPixelRatio: number };
+type BrowserHooks = { beforeScene?: (page: Page) => Promise<void>; beforeRender?: (page: Page) => Promise<void> };
+
+export interface VisualizationAdapter {
+    onConsole(listener: (message: unknown) => void): () => void;
+    initializeEngine(options: Parameters<typeof evaluateInitEngineForVisualization>[0]): Promise<unknown>;
+    beforeScene(backgroundColor?: string): Promise<void>;
+    prepareScene(options: Parameters<typeof evaluatePrepareScene>[0]): Promise<unknown>;
+    render(options: Parameters<typeof evaluateRenderSceneForVisualization>[0]): Promise<void>;
+    expectScreenshot(name: string, options: ScreenshotOptions): Promise<void>;
+}
+
+/**
+ * Strips ES module syntax (import/export) from code so it can be eval'd
+ * in a browser context where BABYLON is available as a UMD global.
+ */
+function stripModuleSyntax(code: string): string {
+    return (
+        code
+            // import ... from '...' (handles multi-line imports where { } spans multiple lines)
+            .replace(/^\s*import\b[\s\S]*?\bfrom\s+['"][^'"]*['"]\s*;?\s*$/gm, "")
+            // Side-effect imports: import '...'
+            .replace(/^\s*import\s+['"][^'"]*['"]\s*;?\s*$/gm, "")
+            // export default <identifier>;
+            .replace(/^\s*export\s+default\s+\w+\s*;?\s*$/gm, "")
+            // export default before function/class → keep the declaration
+            .replace(/^\s*export\s+default\s+(?=(?:async\s+)?function\b|class\b)/gm, "")
+            // export before declarations → keep the declaration
+            .replace(/^\s*export\s+(?=const\b|let\b|var\b|(?:async\s+)?function\b|class\b)/gm, "")
+            // export { ... } [from '...']
+            .replace(/^\s*export\s*\{[^}]*\}(?:\s*from\s*['"][^'"]*['"])?\s*;?\s*$/gm, "")
+            // export * from '...'
+            .replace(/^\s*export\s*\*\s*(?:from\s*['"][^'"]*['"])?\s*;?\s*$/gm, "")
+    );
+}
+
+/**
+ * Detects the scene entry function call expression from code content.
+ * Mirrors the snippet loader's detection logic for eval-based execution.
+ */
+function detectSceneCall(code: string): string {
+    // Playground class pattern: class Playground { static CreateScene(...) { } }
+    if (/class\s+Playground\b/.test(code) && /\bCreateScene\b/.test(code)) {
+        return "Playground.CreateScene(engine, canvas)";
+    }
+    if (/\bdelayCreateScene\b/.test(code)) return "delayCreateScene(engine)";
+    if (/\bdelayLoadScene\b/.test(code)) return "delayLoadScene(engine)";
+    // Check for CreateScene (capital C) only if there's no lowercase createScene
+    if (/\bCreateScene\b/.test(code) && !/\bcreateScene\b/.test(code)) return "CreateScene(engine)";
+    return "createScene(engine)";
+}
+
+interface PreloadedSnippet {
+    code: string;
+    sceneCall: string;
+}
+
+/**
+ * Pre-fetches and parses a playground snippet on the Node side using the snippet loader.
+ * Returns eval-ready code with module syntax stripped, suitable for direct evaluation
+ * in the browser context where BABYLON is available as a UMD global.
+ *
+ * @param playgroundId - The playground snippet ID (e.g. "#ABC123#1").
+ * @param snippetUrl - The snippet server URL.
+ * @returns The eval-ready code and the scene function call expression.
+ */
+async function preloadSnippetCode(playgroundId: string, snippetUrl: string): Promise<PreloadedSnippet> {
+    // Normalize playground ID format
+    if (playgroundId[0] !== "#" || playgroundId.indexOf("#", 1) === -1) {
+        playgroundId += "#0";
+    }
+
+    const response = await FetchSnippet(playgroundId, snippetUrl);
+    const result = await ParseSnippetResponse(response, playgroundId, {
+        moduleFormat: "esm",
+        // Only transpile TS files; pass JS through unchanged to avoid unnecessary overhead
+        transpile: (source, fileName) => (/\.tsx?$/i.test(fileName) ? tsTranspile(source, fileName) : source),
+    });
+
+    if (result.type !== "playground") {
+        throw new Error(`Snippet ${playgroundId} is not a playground snippet (got type: "${result.type}")`);
+    }
+
+    const pgResult = result as IPlaygroundSnippetResult;
+
+    // Use jsFiles which contains properly transpiled JS (TS→JS done, ESM syntax preserved)
+    const entryName = pgResult.manifest?.entry?.replace(/\.tsx?$/i, ".js") ?? "index.js";
+    let code = pgResult.jsFiles[entryName] ?? pgResult.executedCode;
+
+    // Strip module syntax for eval execution in the browser
+    code = stripModuleSyntax(code);
+
+    return { code, sceneCall: detectSceneCall(code) };
+}
 
 export const evaluatePlaywrightVisTests = async (
     engineType = "webgl2",
@@ -11,14 +111,32 @@ export const evaluatePlaywrightVisTests = async (
     debugWait = false,
     logToConsole = true,
     logToFile = false,
-    optionalStateChanges?: {
-        beforeScene?: (page: Page) => Promise<void>;
-        beforeRender?: (page: Page) => Promise<void>;
-    },
+    optionalStateChanges?: BrowserHooks,
     dimensions?: { width?: number; height?: number }
 ) => {
     debug = process.env.DEBUG === "true" || debug;
+    registerVisualizationTests({
+        engineType,
+        createAdapter: (getBaseUrl) => createBrowserVisualizationAdapter(engineType, getBaseUrl, optionalStateChanges, dimensions),
+        testFileName,
+        logToConsole,
+        logToFile,
+    });
+};
 
+export function registerVisualizationTests({
+    engineType,
+    createAdapter,
+    testFileName = "config",
+    logToConsole = true,
+    logToFile = false,
+}: {
+    engineType: string;
+    createAdapter: (getBaseUrl: () => string) => VisualizationAdapter;
+    testFileName?: string;
+    logToConsole?: boolean;
+    logToFile?: boolean;
+}): void {
     const timeout = process.env.TIMEOUT ? +process.env.TIMEOUT : 100000;
 
     if (process.env.TEST_FILENAME) {
@@ -38,7 +156,12 @@ export const evaluatePlaywrightVisTests = async (
 
     const excludeRegexArray = process.env.EXCLUDE_REGEX_ARRAY ? process.env.EXCLUDE_REGEX_ARRAY.split(",") : [];
 
-    const tests: any[] = config.tests.filter((test: any) => {
+    // AFFECTED_TAGS filtering: when set, only run tests whose dependsOn overlaps with affected tags.
+    // If not set or "ALL", run everything. If "NONE", skip all tests.
+    const affectedTagsEnv = process.env.AFFECTED_TAGS;
+    const affectedTagSet = affectedTagsEnv && affectedTagsEnv !== "ALL" && affectedTagsEnv !== "NONE" ? new Set(affectedTagsEnv.split(",")) : null;
+
+    let tests: any[] = config.tests.filter((test: any) => {
         const externallyExcluded = excludeRegexArray.some((regex) => {
             const re = new RegExp(regex, "i");
             return re.test(test.title);
@@ -46,7 +169,43 @@ export const evaluatePlaywrightVisTests = async (
         return !(externallyExcluded || test.excludeFromAutomaticTesting || (test.excludedEngines && test.excludedEngines.includes(engineType)));
     });
 
-    function log(msg: any, title?: string) {
+    // Apply tag-based filtering when AFFECTED_TAGS is set
+    if (affectedTagsEnv === "NONE") {
+        console.log("AFFECTED_TAGS=NONE — skipping all visualization tests");
+        tests = [];
+    } else if (affectedTagSet) {
+        const beforeCount = tests.length;
+        tests = tests.filter((test: any) => {
+            // Tests without dependsOn always run (conservative default)
+            if (!test.dependsOn || test.dependsOn.length === 0) {
+                return true;
+            }
+            return test.dependsOn.some((tag: string) => affectedTagSet.has(tag));
+        });
+        console.log(`AFFECTED_TAGS filtering: ${beforeCount} → ${tests.length} tests (tags: ${affectedTagsEnv})`);
+    }
+
+    // Validate dependsOn tags against tagMap if available
+    const tagMapPath = path.resolve(__dirname, "../visualization/tagMap.json");
+    if (fs.existsSync(tagMapPath)) {
+        try {
+            const tagMap = JSON.parse(fs.readFileSync(tagMapPath, "utf8"));
+            const validTags = new Set<string>(tagMap.tags);
+            for (const test of config.tests) {
+                if (test.dependsOn) {
+                    for (const tag of test.dependsOn) {
+                        if (!validTags.has(tag)) {
+                            console.warn(`[WARN] Unknown tag "${tag}" in dependsOn for test "${test.title}"`);
+                        }
+                    }
+                }
+            }
+        } catch {
+            // Ignore tagMap read errors — validation is optional
+        }
+    }
+
+    function log(msg: unknown, title?: string) {
         const titleToLog = title ? `[${title}]` : "";
         if (logToConsole) {
             console.log(titleToLog, msg);
@@ -56,48 +215,8 @@ export const evaluatePlaywrightVisTests = async (
         }
     }
 
-    let page: Page;
-
-    // test.describe.configure({ mode: "serial" });
-
-    test.beforeAll(async ({ browser }) => {
-        page = await browser.newPage();
-        await page.setViewportSize({ width: dimensions?.width || 600, height: dimensions?.height || 400 });
-        await page.goto(getGlobalConfig({ root: config.root }).baseUrl + `/empty.html`, {
-            // waitUntil: "load",
-            timeout: 0,
-        });
-        await page.waitForSelector("#babylon-canvas", { timeout: 20000 });
-
-        await page.waitForFunction(() => {
-            return window.BABYLON;
-        });
-        page.setDefaultTimeout(0);
-    });
-
-    test.afterAll(async () => {
-        await page.close();
-    });
-
-    test.beforeEach(async () => {
-        await page.evaluate(() => {
-            if (window.scene && window.scene.dispose) {
-                // run the dispose function here
-                window.scene.dispose();
-                window.scene = null;
-                window.engine && window.engine.dispose();
-                window.engine = null;
-            }
-        });
-    });
-
-    test.afterEach(async () => {
-        await page.evaluate(() => {
-            window.engine && window.engine.dispose();
-            window.scene = null;
-            window.engine = null;
-        });
-    });
+    const getConfig = () => getGlobalConfig({ root: config.root, usesDevHost: false });
+    const adapter = createAdapter(() => getConfig().baseUrl);
 
     for (const testCase of tests) {
         if (testCase.excludeFromAutomaticTesting) {
@@ -107,70 +226,156 @@ export const evaluatePlaywrightVisTests = async (
             continue;
         }
         test(testCase.title, async () => {
-            //defensive
-            const logCallback = (msg: any) => {
-                log(msg, testCase.title);
-            };
-            page.on("console", logCallback);
-            console.log("Running test: " + testCase.title, ". Meta: ", testCase.playgroundId || testCase.scriptToRun || testCase.sceneFilename);
-            test.setTimeout(timeout);
+            const stopLogging = adapter.onConsole((msg) => log(msg, testCase.title));
+            try {
+                console.log("Running test: " + testCase.title, ". Meta: ", testCase.playgroundId || testCase.scriptToRun || testCase.sceneFilename);
+                test.setTimeout(timeout);
 
-            // Initialize engine with per-test options from the test case config
-            const rendererData = await page.evaluate(evaluateInitEngineForVisualization, {
-                engineName: engineType,
-                useLargeWorldRendering: testCase.useLargeWorldRendering ?? false,
-                useReverseDepthBuffer: testCase.useReverseDepthBuffer ?? "false",
-                useNonCompatibilityMode: testCase.useNonCompatibilityMode ?? "false",
-                baseUrl: getGlobalConfig({ root: config.root }).baseUrl,
-            });
-            log(rendererData.renderer);
+                // Initialize engine with per-test options from the test case config
+                const renderer = await adapter.initializeEngine({
+                    engineName: engineType,
+                    useLargeWorldRendering: testCase.useLargeWorldRendering ?? false,
+                    useReverseDepthBuffer: testCase.useReverseDepthBuffer ?? "false",
+                    useNDCHalfZRange: testCase.useNDCHalfZRange,
+                    useNonCompatibilityMode: testCase.useNonCompatibilityMode ?? "false",
+                    baseUrl: getConfig().baseUrl,
+                });
+                log(renderer);
+                await adapter.beforeScene(testCase.canvasBackgroundColor);
 
-            if (optionalStateChanges?.beforeScene) {
-                await optionalStateChanges.beforeScene(page);
+                // Pre-load snippet code on the Node side using the snippet loader
+                let snippetCode: string | undefined;
+                let snippetSceneCall: string | undefined;
+                if (testCase.playgroundId) {
+                    try {
+                        const preloaded = await preloadSnippetCode(testCase.playgroundId, getConfig().snippetUrl);
+                        snippetCode = preloaded.code;
+                        snippetSceneCall = preloaded.sceneCall;
+                    } catch (e) {
+                        if (e instanceof PlaygroundDocumentRequiresPreviewError) {
+                            throw e;
+                        }
+                        console.warn(`Failed to preload snippet ${testCase.playgroundId}, falling back to scene runtime fetch:`, e);
+                    }
+                }
+
+                await adapter.prepareScene({
+                    sceneMetadata: { ...testCase, snippetCode, snippetSceneCall },
+                    globalConfig: getConfig(),
+                });
+                const renderCount = testCase.renderCount || 1;
+                await adapter.render({ renderCount, continueRenderingOnDone: !!testCase.continueRenderingOnDone });
+                const screenshotName = (testCase.referenceImage || testCase.title).replace(".png", "") + ".png";
+                await adapter.expectScreenshot(screenshotName, {
+                    threshold: process.env.SCREENSHOT_THRESHOLD ? +process.env.SCREENSHOT_THRESHOLD : 0.035,
+                    maxDiffPixelRatio: (testCase.errorRatio || (process.env.SCREENSHOT_MAX_PIXEL ? +process.env.SCREENSHOT_MAX_PIXEL : 1.1)) / 100,
+                });
+            } finally {
+                stopLogging();
             }
-            await page.evaluate(evaluatePrepareScene, {
-                sceneMetadata: testCase,
-                globalConfig: getGlobalConfig({ root: config.root }),
-            });
-            if (optionalStateChanges?.beforeRender) {
-                await optionalStateChanges.beforeRender(page);
-            }
-            const renderCount = testCase.renderCount || 1;
-            const renderResult = await page.evaluate(evaluateRenderSceneForVisualization, { renderCount, continueRenderingOnDone: !!testCase.continueRenderingOnDone });
-            expect(renderResult).toBeTruthy();
-            if (engineType.startsWith("webgl")) {
-                const glError = await page.evaluate(evaluateIsGLError);
-                expect(glError).toBe(false);
-            }
-            await expect(page).toHaveScreenshot((testCase.referenceImage || testCase.title).replace(".png", "") + ".png", {
-                timeout: 7000,
-                // omitBackground: true,
-                // 3% change in color is allowed
-                threshold: process.env.SCREENSHOT_THRESHOLD ? +process.env.SCREENSHOT_THRESHOLD : 0.035,
-                // default to 1% pixel changed allowed
-                maxDiffPixelRatio: (testCase.errorRatio || (process.env.SCREENSHOT_MAX_PIXEL ? +process.env.SCREENSHOT_MAX_PIXEL : 1.1)) / 100,
-            });
-            page.off("console", logCallback);
         });
     }
-};
+}
+
+function createBrowserVisualizationAdapter(
+    engineType: string,
+    getBaseUrl: () => string,
+    hooks?: BrowserHooks,
+    dimensions?: { width?: number; height?: number }
+): VisualizationAdapter {
+    let page: Page;
+    test.beforeAll(async ({ browser }) => {
+        page = await browser.newPage();
+        await page.setViewportSize({ width: dimensions?.width || 600, height: dimensions?.height || 400 });
+        await page.goto(`${getBaseUrl()}/empty.html`, { timeout: 0 });
+        await page.waitForSelector("#babylon-canvas", { timeout: 20000 });
+        await page.waitForFunction(() => window.BABYLON);
+        page.setDefaultTimeout(0);
+    });
+    test.afterAll(async () => {
+        await page?.close();
+    });
+    test.beforeEach(async () => {
+        await page.evaluate(() => {
+            if (window.scene && window.scene.dispose) {
+                window.scene.dispose();
+                window.scene = null;
+                window.engine && window.engine.dispose();
+                window.engine = null;
+            }
+        });
+    });
+    test.afterEach(async () => {
+        if (page) {
+            await page.evaluate(() => {
+                if (window.scene && window.scene.dispose) {
+                    window.scene.dispose();
+                }
+                window.scene = null;
+                if (window.engine && window.engine.dispose) {
+                    window.engine.dispose();
+                }
+                window.engine = null;
+            });
+        }
+    });
+
+    return {
+        onConsole(listener) {
+            page.on("console", listener);
+            return () => page.off("console", listener);
+        },
+        async initializeEngine(options) {
+            const result = await page.evaluate(evaluateInitEngineForVisualization, options);
+            if (options.useNDCHalfZRange) {
+                test.skip(!result.clipControlSupported, "This WebGL context does not support EXT_clip_control.");
+                expect(result.isNDCHalfZRange).toBe(true);
+            }
+            return result.renderer;
+        },
+        async beforeScene(backgroundColor) {
+            await page.evaluate((color) => {
+                if (color) {
+                    window.canvas?.style.setProperty("background-color", color, "important");
+                } else {
+                    window.canvas?.style.removeProperty("background-color");
+                }
+            }, backgroundColor);
+            await hooks?.beforeScene?.(page);
+        },
+        prepareScene: (options) => page.evaluate(evaluatePrepareScene, options),
+        async render(options) {
+            await hooks?.beforeRender?.(page);
+            expect(await page.evaluate(evaluateRenderSceneForVisualization, options)).toBeTruthy();
+            if (engineType.startsWith("webgl")) {
+                expect(await page.evaluate(evaluateIsGLError)).toBe(false);
+            }
+        },
+        expectScreenshot: (name, options) => expect(page).toHaveScreenshot(name, { timeout: 7000, ...options }),
+    };
+}
 
 /* eslint-disable @typescript-eslint/naming-convention */
 declare const BABYLON: typeof window.BABYLON;
 
-export const evaluateInitEngineForVisualization = async ({
-    engineName,
-    useLargeWorldRendering,
-    useReverseDepthBuffer,
-    useNonCompatibilityMode,
-    baseUrl,
-}: {
-    engineName: string;
-    useLargeWorldRendering: boolean;
-    useReverseDepthBuffer: string | number;
-    useNonCompatibilityMode: string | number;
-    baseUrl: string;
-}) => {
+export const evaluateInitEngineForVisualization = async (
+    {
+        engineName,
+        useLargeWorldRendering,
+        useReverseDepthBuffer,
+        useNDCHalfZRange,
+        useNonCompatibilityMode,
+        baseUrl,
+    }: {
+        engineName: string;
+        useLargeWorldRendering: boolean;
+        useReverseDepthBuffer: string | number;
+        useNDCHalfZRange?: boolean;
+        useNonCompatibilityMode: string | number;
+        baseUrl: string;
+    },
+    createEngine?: () => NonNullable<typeof window.engine>
+) => {
     engineName = engineName ? engineName.toLowerCase() : "webgl2";
     if (window.engine) {
         window.engine.dispose();
@@ -214,8 +419,12 @@ export const evaluateInitEngineForVisualization = async ({
     window.forceUseReverseDepthBuffer = useReverseDepthBuffer === 1 || useReverseDepthBuffer === "true";
     window.forceUseNonCompatibilityMode = useNonCompatibilityMode === 1 || useNonCompatibilityMode === "true";
 
-    window.canvas = document.getElementById("babylon-canvas") as HTMLCanvasElement;
-    if (engineName === "webgpu") {
+    if (!createEngine) {
+        window.canvas = document.getElementById("babylon-canvas") as HTMLCanvasElement;
+    }
+    if (createEngine) {
+        window.engine = createEngine();
+    } else if (engineName === "webgpu") {
         const glslangOptions = {
             jsPath: baseUrl + "/glslang/glslang.js",
             wasmPath: baseUrl + "/glslang/glslang.wasm",
@@ -249,6 +458,7 @@ export const evaluateInitEngineForVisualization = async ({
             failIfMajorPerformanceCaveat: true,
             powerPreference: "high-performance",
             useLargeWorldRendering: useLargeWorldRendering,
+            useNDCHalfZRange,
         });
         engine.enableOfflineSupport = false;
         engine.setDitheringState(false);
@@ -269,12 +479,15 @@ export const evaluateInitEngineForVisualization = async ({
         forceUseNonCompatibilityMode: window.forceUseNonCompatibilityMode,
         engineName,
         renderer: (window.engine as any)._glRenderer,
+        clipControlSupported: useNDCHalfZRange && window.engine?._gl?.getSupportedExtensions()?.includes("EXT_clip_control"),
+        isNDCHalfZRange: window.engine?.isNDCHalfZRange,
     };
 };
 
 export const evaluatePrepareScene = async ({
     sceneMetadata,
     globalConfig,
+    maxSnippetRetries = 5,
 }: {
     sceneMetadata: {
         sceneFolder?: string;
@@ -286,8 +499,11 @@ export const evaluatePrepareScene = async ({
         functionToCall?: string;
         replace?: string;
         playgroundId?: string;
+        snippetCode?: string;
+        snippetSceneCall?: string;
     };
     globalConfig: { root: string; snippetUrl: any; pgRoot: string };
+    maxSnippetRetries?: number;
 }) => {
     window.seed = 1;
     window.Math.random = function () {
@@ -305,32 +521,59 @@ export const evaluatePrepareScene = async ({
         }
 
         const retryTime = 500;
-        const maxRetry = 5;
+        class UnsupportedDocumentError extends Error {}
         let retry = 0;
 
         const runSnippet = async function () {
-            const data = await fetch(globalConfig.snippetUrl + sceneMetadata.playgroundId!.replace(/#/g, "/"));
-            const snippet = await data.json();
-            const payload = JSON.parse(snippet.jsonPayload);
-            let code = "";
-            // If payload.version, definitely v2 manifest
-            // This is intentionally constrained to the existing happy path of running vis tests
-            // Rules for V2 manifests assuming:
-            // - Single entry point
-            // - No relative/npm imports
-            // - JS only
-            if (Object.prototype.hasOwnProperty.call(payload, "version")) {
-                const v2Manifest = JSON.parse(payload.code);
-                code = v2Manifest.files[v2Manifest.entry];
-                // Sanitize two common export types for existing and migrated PGs and newly-created PGs.
-                code = code
-                    .replace(/export default \w+/g, "")
-                    .replace(/export const /g, "const ")
-                    .replace(/export var /g, "var ");
+            let code: string;
+
+            if (sceneMetadata.snippetCode) {
+                // Use pre-parsed code from the snippet loader (parsed on the Node side)
+                code = sceneMetadata.snippetCode;
             } else {
-                code = payload.code.toString();
+                // Fallback: fetch and parse in the browser (when pre-loading was not available)
+                const data = await fetch(globalConfig.snippetUrl + sceneMetadata.playgroundId!.replace(/#/g, "/"));
+                const snippet = await data.json();
+                const payload = JSON.parse(snippet.jsonPayload);
+                const isV3 = (source: string) => {
+                    try {
+                        return JSON.parse(source)?.formatVersion === 3;
+                    } catch {
+                        return false;
+                    }
+                };
+                const hasV3Unicode = () => {
+                    if (typeof payload.unicode !== "string" || !payload.unicode) {
+                        return false;
+                    }
+                    try {
+                        return isV3(new TextDecoder().decode(Uint8Array.from(atob(payload.unicode), (c) => c.charCodeAt(0))));
+                    } catch {
+                        // This fallback historically reads the plain mirror.
+                        return false;
+                    }
+                };
+                if (payload.formatVersion === 3 || isV3(payload.code) || hasV3Unicode()) {
+                    throw new UnsupportedDocumentError("V3 Playground documents cannot run in the legacy visualization harness.");
+                }
+                if (Object.prototype.hasOwnProperty.call(payload, "version")) {
+                    const v2Manifest = JSON.parse(payload.code);
+                    code = v2Manifest.files[v2Manifest.entry];
+                    // Strip module syntax — imports are not needed (BABYLON is a UMD global)
+                    code = code
+                        .replace(/^\s*import\b[\s\S]*?\bfrom\s+['"][^'"]*['"]\s*;?\s*$/gm, "")
+                        .replace(/^\s*import\s+['"][^'"]*['"]\s*;?\s*$/gm, "")
+                        .replace(/^\s*export\s+default\s+\w+\s*;?\s*$/gm, "")
+                        .replace(/^\s*export\s+default\s+(?=(?:async\s+)?function\b|class\b)/gm, "")
+                        .replace(/^\s*export\s+(?=const\b|let\b|var\b|(?:async\s+)?function\b|class\b)/gm, "")
+                        .replace(/^\s*export\s*\{[^}]*\}(?:\s*from\s*['"][^'"]*['"])?\s*;?\s*$/gm, "")
+                        .replace(/^\s*export\s*\*\s*(?:from\s*['"][^'"]*['"])?\s*;?\s*$/gm, "");
+                } else {
+                    code = payload.code.toString();
+                }
             }
 
+            // Apply playground URL replacements
             code = code
                 .replace(/("|')\/textures\//g, "$1" + globalConfig.pgRoot + "/textures/")
                 .replace(/("|')textures\//g, "$1" + globalConfig.pgRoot + "/textures/")
@@ -348,7 +591,25 @@ export const evaluatePrepareScene = async ({
                 }
             }
 
-            const loadedScene = eval(code + "\ncreateScene(engine)");
+            // Detect which scene function to call.
+            // Pre-loaded snippets provide sceneCall from the snippet loader;
+            // for browser-fetched code, detect from the code content.
+            let sceneCall = sceneMetadata.snippetSceneCall;
+            if (!sceneCall) {
+                if (/class\s+Playground\b/.test(code) && /\bCreateScene\b/.test(code)) {
+                    sceneCall = "Playground.CreateScene(engine, canvas)";
+                } else if (/\bdelayCreateScene\b/.test(code)) {
+                    sceneCall = "delayCreateScene(engine)";
+                } else if (/\bdelayLoadScene\b/.test(code)) {
+                    sceneCall = "delayLoadScene(engine)";
+                } else if (/\bCreateScene\b/.test(code) && !/\bcreateScene\b/.test(code)) {
+                    sceneCall = "CreateScene(engine)";
+                } else {
+                    sceneCall = "createScene(engine)";
+                }
+            }
+
+            const loadedScene = eval(code + "\n" + sceneCall);
 
             if (loadedScene.then) {
                 // Handle if createScene returns a promise
@@ -362,7 +623,10 @@ export const evaluatePrepareScene = async ({
             try {
                 await runSnippet();
             } catch (e) {
-                if (retry < maxRetry) {
+                if (e instanceof UnsupportedDocumentError) {
+                    throw e;
+                }
+                if (retry < maxSnippetRetries) {
                     retry++;
                     // wait for retryTime
                     await new Promise((resolve) => setTimeout(resolve, retryTime));
@@ -422,32 +686,25 @@ export const evaluateRenderSceneForVisualization = async ({ renderCount, continu
             if (window.scene.activeCamera && (window.scene.activeCamera as any).useAutoRotationBehavior) {
                 (window.scene.activeCamera as any).useAutoRotationBehavior = false;
             }
-            const sceneAdts: any[] = window.scene!.textures.filter((t: any) => t.getClassName() === "AdvancedDynamicTexture");
-            const adtsAreReady = () => {
-                return sceneAdts.every((adt: any) => adt.guiIsReady());
-            };
-            let renderAfterGuiIsReadyCount = 1;
             window.engine.runRenderLoop(function () {
                 try {
-                    if (renderCount <= 0 && renderAfterGuiIsReadyCount <= 0) {
-                        if (window.scene!.isReady()) {
+                    if (renderCount <= 0) {
+                        const ready = window.scene!.isReady();
+                        if (!ready || !continueRenderingOnDone) {
+                            window.engine && window.engine.stopRenderLoop();
+                        }
+                        if (ready) {
                             if (continueRenderingOnDone) {
                                 window.scene && window.scene.render();
-                            } else {
-                                window.engine && window.engine.stopRenderLoop();
                             }
-                            return resolve(true);
                         } else {
                             console.error("Scene is not ready after rendering is done");
-                            return resolve(false);
                         }
+                        return resolve(ready);
                     } else {
                         (window as any).onRenderCallback && (window as any).onRenderCallback();
                         window.scene && window.scene.render();
                         renderCount--;
-                        if (adtsAreReady()) {
-                            renderAfterGuiIsReadyCount--;
-                        }
                     }
                 } catch (e) {
                     window.engine && window.engine.stopRenderLoop();

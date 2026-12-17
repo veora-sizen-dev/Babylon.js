@@ -1,22 +1,25 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import { VertexBuffer } from "core/Buffers/buffer";
-import type { Camera } from "core/Cameras/camera";
+import { type Camera } from "core/Cameras/camera";
 import { Constants } from "core/Engines/constants";
 import { Material } from "core/Materials/material";
 import { PBRBaseMaterial } from "core/Materials/PBR/pbrBaseMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
-import type { BaseTexture } from "core/Materials/Textures/baseTexture";
-import type { Texture } from "core/Materials/Textures/texture";
+import { type BaseTexture } from "core/Materials/Textures/baseTexture";
+import { type Texture } from "core/Materials/Textures/texture";
 import { Color3 } from "core/Maths/math.color";
 import { Matrix, Vector2 } from "core/Maths/math.vector";
-import type { Geometry } from "core/Meshes/geometry";
-import type { Mesh } from "core/Meshes/mesh";
+import { type Geometry } from "core/Meshes/geometry";
+import { type Mesh } from "core/Meshes/mesh";
 import { DumpTools } from "core/Misc/dumpTools";
+import { GetMimeType } from "core/Misc/fileTools";
 import { Tools } from "core/Misc/tools";
-import type { Scene } from "core/scene";
-import type { FloatArray, Nullable } from "core/types";
+import { type Scene } from "core/scene";
+import { type FloatArray, type Nullable } from "core/types";
 import { IsNoopNode } from "../exportUtils";
 import { GetTextureDataAsync } from "core/Misc/textureTools";
+import { ImageMimeType } from "babylonjs-gltf2interface";
+import { GetCachedImageAsync } from "../exportImageUtils";
 
 /**
  * Ported from https://github.com/mrdoob/three.js/blob/master/examples/jsm/exporters/USDZExporter.js
@@ -25,6 +28,9 @@ import { GetTextureDataAsync } from "core/Misc/textureTools";
 
 // FFlate access
 declare const fflate: any;
+
+type USDZTextureMimeType = Extract<ImageMimeType, ImageMimeType.JPEG | ImageMimeType.PNG>;
+type TextureToExport = { texture: BaseTexture; mimeType: USDZTextureMimeType; ext: string };
 
 /**
  * Options for the USDZ export
@@ -262,7 +268,7 @@ function BuildXform(mesh: Mesh, matrix: Matrix) {
 `;
 }
 
-function BuildMaterials(materials: { [key: string]: Material }, textureToExports: { [key: string]: BaseTexture }, options: IUSDZExportOptions) {
+function BuildMaterials(materials: { [key: string]: Material }, textureToExports: { [key: string]: TextureToExport }, options: IUSDZExportOptions) {
     const array: string[] = [];
 
     for (const uuid in materials) {
@@ -292,8 +298,8 @@ function BuildWrapping(wrapping: number) {
     }
 }
 
-function BuildColor4(color: Color3) {
-    return `(${color.r}, ${color.g}, ${color.b}, 1.0)`;
+function BuildColor4(color: Color3, alpha = 1.0) {
+    return `(${color.r}, ${color.g}, ${color.b}, ${alpha})`;
 }
 
 function BuildVector2(vector: Vector2) {
@@ -304,17 +310,24 @@ function BuildColor(color: Color3) {
     return `(${color.r}, ${color.g}, ${color.b})`;
 }
 
+function IsUSDZTextureMimeType(mimeType: string | undefined): mimeType is USDZTextureMimeType {
+    return mimeType === ImageMimeType.JPEG || mimeType === ImageMimeType.PNG;
+}
+
 function BuildTexture(
     texture: Texture,
     material: Material,
     mapType: string,
     color: Nullable<Color3>,
-    textureToExports: { [key: string]: BaseTexture },
+    textureToExports: { [key: string]: TextureToExport },
     options: IUSDZExportOptions
 ) {
     const id = texture.getInternalTexture()!.uniqueId + "_" + texture.invertY;
+    const sourceMimeType = texture.mimeType || GetMimeType(texture.getInternalTexture()?.url ?? "");
+    const mimeType = IsUSDZTextureMimeType(sourceMimeType) ? sourceMimeType : ImageMimeType.PNG;
+    const ext = mimeType === ImageMimeType.JPEG ? "jpg" : "png";
 
-    textureToExports[id] = texture;
+    textureToExports[id] = { texture, mimeType, ext };
 
     const uv = texture.coordinatesIndex > 0 ? "st" + texture.coordinatesIndex : "st";
     const repeat = new Vector2(texture.uScale, texture.vScale);
@@ -330,6 +343,18 @@ function BuildTexture(
 
     offset.x += xRotationOffset * repeat.x;
     offset.y += (1 - yRotationOffset) * repeat.y;
+
+    let scaleAndBias = "";
+    if (mapType === "normal") {
+        const scale = texture.level ?? 1;
+        const bias = -scale === 0 ? 0 : -scale;
+        scaleAndBias = `
+        float4 inputs:scale = (${2 * scale}, ${2 * scale}, 2, 1)
+        float4 inputs:bias = (${bias}, ${bias}, -1, 0)`;
+    } else if (color) {
+        scaleAndBias = `
+        float4 inputs:scale = ${BuildColor4(color, mapType === "diffuse" ? material.alpha : 1.0)}`;
+    }
 
     return `
     def Shader "PrimvarReader_${mapType}"
@@ -353,10 +378,9 @@ function BuildTexture(
     def Shader "Texture_${texture.uniqueId}_${mapType}"
     {
         uniform token info:id = "UsdUVTexture"
-        asset inputs:file = @textures/Texture_${id}.png@
-        float2 inputs:st.connect = </Root/Materials/Material_${material.uniqueId}/Transform2d_${mapType}.outputs:result>
-        ${color ? "float4 inputs:scale = " + BuildColor4(color) : ""}
-        token inputs:sourceColorSpace = "${texture.gammaSpace ? "sRGB" : "raw"}"
+        asset inputs:file = @textures/Texture_${id}.${ext}@
+        float2 inputs:st.connect = </Root/Materials/Material_${material.uniqueId}/Transform2d_${mapType}.outputs:result>${scaleAndBias}
+        token inputs:sourceColorSpace = "${mapType === "normal" ? "raw" : texture.gammaSpace ? "sRGB" : "raw"}"
         token inputs:wrapS = "${BuildWrapping(texture.wrapU)}"
         token inputs:wrapT = "${BuildWrapping(texture.wrapV)}"
         float outputs:r
@@ -435,7 +459,7 @@ function ExtractTextureInformations(material: Material) {
     return defaults;
 }
 
-function BuildMaterial(material: Material, textureToExports: { [key: string]: BaseTexture }, options: IUSDZExportOptions) {
+function BuildMaterial(material: Material, textureToExports: { [key: string]: TextureToExport }, options: IUSDZExportOptions) {
     // https://graphics.pixar.com/usd/docs/UsdPreviewSurface-Proposal.html
 
     const pad = "			";
@@ -466,6 +490,8 @@ function BuildMaterial(material: Material, textureToExports: { [key: string]: Ba
         clearCoatRoughness,
         clearCoatRoughnessMap,
     } = ExtractTextureInformations(material);
+
+    const hasDiffuseOpacity = diffuseMap !== null && (material.needAlphaBlending() || material.needAlphaTesting());
 
     if (diffuseMap !== null) {
         inputs.push(`${pad}color3f inputs:diffuseColor.connect = </Root/Materials/Material_${material.uniqueId}/Texture_${diffuseMap.uniqueId}_diffuse.outputs:rgb>`);
@@ -525,7 +551,7 @@ function BuildMaterial(material: Material, textureToExports: { [key: string]: Ba
         inputs.push(`${pad}float inputs:opacityThreshold = 0.0001`);
 
         samplers.push(BuildTexture(alphaMap as Texture, material, "opacity", null, textureToExports, options));
-    } else {
+    } else if (!hasDiffuseOpacity) {
         inputs.push(`${pad}float inputs:opacity = ${material.alpha}`);
     }
 
@@ -732,7 +758,7 @@ export async function USDZExportAsync(scene: Scene, options: Partial<IUSDZExport
     output += BuildSceneEnd();
 
     // Materials
-    const textureToExports: { [key: string]: BaseTexture } = {};
+    const textureToExports: { [key: string]: TextureToExport } = {};
     output += BuildMaterials(materialToExports, textureToExports, localOptions);
 
     // Close root
@@ -743,16 +769,24 @@ export async function USDZExportAsync(scene: Scene, options: Partial<IUSDZExport
 
     // Textures
     for (const id in textureToExports) {
-        const texture = textureToExports[id];
+        const { texture, ext, mimeType } = textureToExports[id];
 
-        const size = texture.getSize();
+        // Try to get the image directly from the internal texture buffer (works without WebGL/canvas)
         // eslint-disable-next-line no-await-in-loop
-        const textureData = await GetTextureDataAsync(texture);
+        const cachedImage = await GetCachedImageAsync(texture);
+        if (cachedImage && IsUSDZTextureMimeType(cachedImage.mimeType) && cachedImage.mimeType === mimeType) {
+            files[`textures/Texture_${id}.${ext}`] = new Uint8Array(cachedImage.data);
+        } else {
+            // Fall back to GPU texture read + DumpTools (requires WebGL/canvas context)
+            const size = texture.getSize();
+            // eslint-disable-next-line no-await-in-loop
+            const textureData = await GetTextureDataAsync(texture);
 
-        // eslint-disable-next-line no-await-in-loop
-        const fileContent = await DumpTools.DumpDataAsync(size.width, size.height, textureData, "image/png", undefined, false, true);
+            // eslint-disable-next-line no-await-in-loop
+            const fileContent = await DumpTools.DumpDataAsync(size.width, size.height, textureData, mimeType, undefined, false, true);
 
-        files[`textures/Texture_${id}.png`] = new Uint8Array(fileContent as ArrayBuffer).slice(); // This is to avoid getting a link and not a copy
+            files[`textures/Texture_${id}.${ext}`] = new Uint8Array(fileContent as ArrayBuffer).slice(); // This is to avoid getting a link and not a copy
+        }
     }
 
     // 64 byte alignment

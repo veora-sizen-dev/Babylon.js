@@ -1,12 +1,13 @@
-import { Vector3, Matrix, Quaternion, TmpVectors } from "../Maths/math.vector";
-import type { Scene } from "../scene";
-import { Camera } from "../Cameras/camera";
-import { FreeCamera } from "../Cameras/freeCamera";
-import { TargetCamera } from "../Cameras/targetCamera";
-import type { WebXRSessionManager } from "./webXRSessionManager";
+import { Vector3, Matrix, Quaternion, TmpVectors } from "../Maths/math.vector.pure";
+import { type Scene } from "../scene";
+import { Camera } from "../Cameras/camera.pure";
+import { FreeCamera } from "../Cameras/freeCamera.pure";
+import { TargetCamera } from "../Cameras/targetCamera.pure";
+import { type WebXRSessionManager } from "./webXRSessionManager";
 import { Viewport } from "../Maths/math.viewport";
-import { Observable } from "../Misc/observable";
+import { Observable, type Observer } from "../Misc/observable";
 import { WebXRTrackingState } from "./webXRTypes";
+import { type Nullable } from "../types";
 
 /**
  * WebXR Camera which holds the views for the xrSession
@@ -16,6 +17,8 @@ export class WebXRCamera extends FreeCamera {
     private static _ScaleReadOnly = Vector3.One();
 
     private _firstFrame = false;
+    private _xrSessionInitObserver: Nullable<Observer<XRSession>> = null;
+    private _xrFrameObserver: Nullable<Observer<XRFrame>> = null;
     private _referenceQuaternion: Quaternion = Quaternion.Identity();
     private _referencedPosition: Vector3 = new Vector3();
     private _trackingState: WebXRTrackingState = WebXRTrackingState.NOT_TRACKING;
@@ -92,7 +95,7 @@ export class WebXRCamera extends FreeCamera {
         this.freezeProjectionMatrix();
         this._deferOnly = true;
 
-        this._xrSessionManager.onXRSessionInit.add(() => {
+        this._xrSessionInitObserver = this._xrSessionManager.onXRSessionInit.add(() => {
             this._referencedPosition.copyFromFloats(0, 0, 0);
             this._referenceQuaternion.copyFromFloats(0, 0, 0, 1);
             // first frame - camera's y position should be 0 for the correct offset
@@ -103,7 +106,7 @@ export class WebXRCamera extends FreeCamera {
 
         // Check transformation changes on each frame. Callback is added to be first so that the transformation will be
         // applied to the rest of the elements using the referenceSpace object
-        this._xrSessionManager.onXRFrameObservable.add(
+        this._xrFrameObserver = this._xrSessionManager.onXRFrameObservable.add(
             () => {
                 if (this._firstFrame) {
                     this._updateFromXRSession();
@@ -180,7 +183,7 @@ export class WebXRCamera extends FreeCamera {
         mat.decompose(undefined, this.rotationQuaternion, this.position);
         // set the ground level
         this.position.y = 0;
-        Quaternion.FromEulerAnglesToRef(0, this.rotationQuaternion.toEulerAngles().y, 0, this.rotationQuaternion);
+        Quaternion.FromEulerAnglesToRef(0, this.rotationQuaternion._toEulerAnglesToRef(new Vector3(), true).y, 0, this.rotationQuaternion);
         this._firstFrame = true;
         if (resetToBaseReferenceSpace) {
             this._xrSessionManager.resetReferenceSpace();
@@ -207,12 +210,16 @@ export class WebXRCamera extends FreeCamera {
         tmpVector.y = 0;
         tmpVector.normalize();
         const yRotation = Math.atan2(tmpVector.x, tmpVector.z) + (this._scene.useRightHandedSystem ? Math.PI : 0);
-        this.rotationQuaternion.toEulerAnglesToRef(tmpVector);
+        this.rotationQuaternion._toEulerAnglesToRef(tmpVector, true);
         Quaternion.FromEulerAnglesToRef(tmpVector.x, yRotation, tmpVector.z, this.rotationQuaternion);
     }
 
     public override dispose() {
         this._xrSessionManager.onWorldScaleFactorChangedObservable.removeCallback(this._onWorldScaleFactorChanged);
+        this._xrSessionManager.onXRSessionInit.remove(this._xrSessionInitObserver);
+        this._xrSessionInitObserver = null;
+        this._xrSessionManager.onXRFrameObservable.remove(this._xrFrameObserver);
+        this._xrFrameObserver = null;
         super.dispose();
         this._lastXRViewerPose = undefined;
         this.onTrackingStateChanged.clear();
@@ -248,17 +255,19 @@ export class WebXRCamera extends FreeCamera {
             this._updateDepthNearFar();
         }
 
-        if (pose.transform) {
-            const orientation = pose.transform.orientation;
-            if (pose.transform.orientation.x === undefined) {
+        const transform = pose.transform;
+        if (transform) {
+            const orientation = transform.orientation;
+            const orientationX = orientation.x;
+            if (orientationX === undefined) {
                 // Babylon native polyfill can return an undefined orientation value
                 // When not initialized
                 return;
             }
-            const pos = pose.transform.position;
+            const pos = transform.position;
             this._referencedPosition.set(pos.x, pos.y, pos.z).scaleInPlace(this._xrSessionManager.worldScalingFactor);
 
-            this._referenceQuaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
+            this._referenceQuaternion.set(orientationX, orientation.y, orientation.z, orientation.w);
             if (!this._scene.useRightHandedSystem) {
                 this._referencedPosition.z *= -1;
                 this._referenceQuaternion.z *= -1;
@@ -282,12 +291,16 @@ export class WebXRCamera extends FreeCamera {
         }
 
         // Update camera rigs
-        if (this.rigCameras.length !== pose.views.length) {
-            this._updateNumberOfRigCameras(pose.views.length);
+        const views = pose.views;
+        this._xrSessionManager._setCurrentFrameViewCount?.(this._xrSessionManager.currentFrame, views.length);
+        // The frame's active near plane, read from the render state at most once per update (it only changes between frames)
+        let activeNear: number | undefined;
+        if (this.rigCameras.length !== views.length) {
+            this._updateNumberOfRigCameras(views.length);
         }
 
-        for (let i = 0; i < pose.views.length; i++) {
-            const view = pose.views[i];
+        for (let i = 0; i < views.length; i++) {
+            const view = views[i];
             const currentRig = <TargetCamera>this.rigCameras[i];
             // update right and left, where applicable
             if (!currentRig.isLeftCamera && !currentRig.isRightCamera) {
@@ -308,8 +321,9 @@ export class WebXRCamera extends FreeCamera {
                 }
             }
             // Update view/projection matrix
-            const pos = view.transform.position;
-            const orientation = view.transform.orientation;
+            const viewTransform = view.transform;
+            const pos = viewTransform.position;
+            const orientation = viewTransform.orientation;
 
             currentRig.parent = this.parent;
 
@@ -320,14 +334,35 @@ export class WebXRCamera extends FreeCamera {
                 currentRig.rotationQuaternion.z *= -1;
                 currentRig.rotationQuaternion.w *= -1;
             }
-            Matrix.FromFloat32ArrayToRefScaled(view.projectionMatrix, 0, 1, currentRig._projectionMatrix);
+            const projection = view.projectionMatrix;
+            Matrix.FromFloat32ArrayToRefScaled(projection, 0, 1, currentRig._projectionMatrix);
+
+            // XR rig cameras use the runtime's projection matrix instead of the engine's projection builder.
+            // When the engine clips at [0, 1], probe the runtime's matrix at the near plane before changing handedness.
+            // WebXR view space is right-handed (-Z forward), so a [-1, 1] projection maps (0, 0, -near) to NDC z ~= -1,
+            // while a [0, 1] projection maps it to ~= 0. Both mappings assume the runtime's standard depth ordering.
+            if (this._scene.getEngine().isNDCHalfZRange) {
+                // updateRenderState applies camera minZ changes starting on the next XR frame.
+                const near = (activeNear ??= this._xrSessionManager.session.renderState.depthNear);
+                let needsHalfZConversion: boolean;
+                if (near > 0) {
+                    const ndc = Vector3.TransformCoordinatesFromFloatsToRef(0, 0, -near, currentRig._projectionMatrix, TmpVectors.Vector3[0]);
+                    needsHalfZConversion = ndc.z < -0.5;
+                } else {
+                    // Without a positive near distance, assume the runtime supplied a full-range projection.
+                    needsHalfZConversion = true;
+                }
+                if (needsHalfZConversion) {
+                    currentRig._projectionMatrix._convertProjectionToHalfZRangeInPlace();
+                }
+            }
 
             if (!this._scene.useRightHandedSystem) {
                 currentRig._projectionMatrix.toggleProjectionMatrixHandInPlace();
             }
 
             // fov
-            const fov = Math.atan2(1, view.projectionMatrix[5]) * 2;
+            const fov = Math.atan2(1, projection[5]) * 2;
             currentRig.fov = fov;
             // first camera?
             if (i === 0) {
@@ -336,20 +371,25 @@ export class WebXRCamera extends FreeCamera {
             }
 
             const renderTargetTexture = this._xrSessionManager.getRenderTargetTextureForView(view);
+            const wasRenderingMultiview = this._renderingMultiview;
             this._renderingMultiview = renderTargetTexture?._texture?.isMultiview || false;
             if (this._renderingMultiview) {
                 // For multiview, the render target texture is the same per-view (just the slice index is different),
                 // so we only need to set the output render target once for the rig parent.
+                currentRig.outputRenderTarget = null;
                 if (i == 0) {
                     this._xrSessionManager.trySetViewportForView(this.viewport, view);
                     this.outputRenderTarget = renderTargetTexture;
                 }
             } else {
+                if (wasRenderingMultiview) {
+                    this.outputRenderTarget = null;
+                }
                 // Update viewport
                 this._xrSessionManager.trySetViewportForView(currentRig.viewport, view);
 
                 // Set cameras to render to the session's render target
-                currentRig.outputRenderTarget = renderTargetTexture || this._xrSessionManager.getRenderTargetTextureForView(view);
+                currentRig.outputRenderTarget = renderTargetTexture;
             }
 
             // Replicate parent rig camera behavior

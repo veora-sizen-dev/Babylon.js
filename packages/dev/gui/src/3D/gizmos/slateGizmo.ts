@@ -1,17 +1,16 @@
 import { Gizmo } from "core/Gizmos/gizmo";
 import { Epsilon } from "core/Maths/math.constants";
-import { Matrix, Quaternion, TmpVectors, Vector3 } from "core/Maths/math.vector";
-import type { Scene } from "core/scene";
-import type { AbstractMesh } from "core/Meshes/abstractMesh";
-import { TransformNode } from "core/Meshes/transformNode";
-import type { Observer } from "core/Misc/observable";
+import { Matrix, Quaternion, TmpVectors, Vector3 } from "core/Maths/math.vector.pure";
+import { type Scene } from "core/scene";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
+import { TransformNode } from "core/Meshes/transformNode.pure";
+import { type Observer } from "core/Misc/observable";
 import { PivotTools } from "core/Misc/pivotTools";
-import type { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
-import type { Nullable } from "core/types";
+import { type UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
+import { type Nullable } from "core/types";
 
-import type { HolographicSlate } from "../controls/holographicSlate";
-import type { GizmoHandle } from "./gizmoHandle";
-import { CornerHandle, SideHandle } from "./gizmoHandle";
+import { type HolographicSlate } from "../controls/holographicSlate";
+import { type GizmoHandle, CornerHandle, SideHandle } from "./gizmoHandle";
 
 // Mask contains the influence of the drag offset vectors on dimensions or origin of the slate
 // Mask vector is multiplied to the offset vector
@@ -52,7 +51,7 @@ export class SlateGizmo extends Gizmo {
     private _attachedSlate: Nullable<HolographicSlate> = null;
     private _existingSlateScale = new Vector3();
     /**
-     * If set, the handles will increase in size based on the distance away from the camera to have a consistent screen size (Default: true)
+     * If set, the handles will increase in size based on the distance away from the camera to have a consistent screen size (Default: false)
      */
     public fixedScreenSize = false;
     /**

@@ -1,10 +1,10 @@
 import { HDRCubeTexture } from "core/Materials/Textures/hdrCubeTexture";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
-import type { Scene } from "core/scene";
+import { type Scene } from "core/scene";
 import { LocalStorageHelper } from "./localStorageHelper";
-import type { GlobalState } from "../globalState";
-import type { StandardMaterial } from "core/Materials/standardMaterial";
-import type { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { type GlobalState } from "../globalState";
+import { type StandardMaterial } from "core/Materials/standardMaterial";
+import { type PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { Texture } from "core/Materials/Textures/texture";
 import { EngineStore } from "core/Engines/engineStore";
 import { EXRCubeTexture } from "core/Materials/Textures/exrCubeTexture";
@@ -31,11 +31,11 @@ export class EnvironmentTools {
             rotationY = this.SkyboxesRotation[defaultSkyboxIndex];
         }
 
-        if (path.indexOf(".hdr") === path.length - 4) {
+        if (path.endsWith(".hdr")) {
             return new HDRCubeTexture(path, scene, 256, false, true, false, true, undefined, undefined, undefined, true, true);
         }
 
-        if (path.indexOf(".exr") === path.length - 4) {
+        if (path.endsWith(".exr")) {
             return new EXRCubeTexture(path, scene, 256, false, true, false, true, undefined, undefined, undefined, true, true);
         }
 

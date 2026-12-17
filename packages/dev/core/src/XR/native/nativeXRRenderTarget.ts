@@ -1,10 +1,11 @@
-import type { RenderTargetTexture } from "../../Materials/Textures/renderTargetTexture";
-import type { Viewport } from "../../Maths/math.viewport";
-import type { Nullable } from "../../types";
+import { type RenderTargetTexture } from "../../Materials/Textures/renderTargetTexture";
+import { type Viewport } from "../../Maths/math.viewport";
+import { type Nullable } from "../../types";
 import { WebXRLayerWrapper } from "../webXRLayerWrapper";
-import { WebXRLayerRenderTargetTextureProvider } from "../webXRRenderTargetTextureProvider";
-import type { WebXRSessionManager } from "../webXRSessionManager";
-import type { WebXRRenderTarget } from "../webXRTypes";
+import { type WebXRLayerRenderTargetTextureProvider } from "../webXRRenderTargetTextureProvider";
+import { WebXRWebGLRenderTargetTextureProvider } from "../webXRWebGLRenderTargetTextureProvider";
+import { type WebXRSessionManager } from "../webXRSessionManager";
+import { type WebXRRenderTarget } from "../webXRTypes";
 
 /**
  * Wraps XRWebGLLayer's created by Babylon Native.
@@ -26,7 +27,7 @@ export class NativeXRLayerWrapper extends WebXRLayerWrapper {
  * Provides render target textures for layers created by Babylon Native.
  * @internal
  */
-export class NativeXRLayerRenderTargetTextureProvider extends WebXRLayerRenderTargetTextureProvider {
+export class NativeXRLayerRenderTargetTextureProvider extends WebXRWebGLRenderTargetTextureProvider {
     private _nativeRTTProvider: WebXRLayerRenderTargetTextureProvider;
     private _nativeLayer: XRWebGLLayer;
 

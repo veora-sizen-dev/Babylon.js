@@ -1,8 +1,8 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 /* eslint-disable babylonjs/available */
 /* eslint-disable jsdoc/require-jsdoc */
-import type { ShaderLanguage } from "../../Materials/shaderLanguage";
-import type { _IShaderProcessingContext } from "../Processors/shaderProcessingOptions";
+import { type ShaderLanguage } from "../../Materials/shaderLanguage";
+import { type _IShaderProcessingContext } from "../Processors/shaderProcessingOptions";
 
 const MaxGroups = 4;
 const MaxBindingsPerGroup = 1 << 16;
@@ -31,6 +31,7 @@ export interface WebGPUTextureDescription {
     autoBindSampler?: boolean;
     isTextureArray: boolean;
     isStorageTexture: boolean;
+    storageTextureAccess?: GPUStorageTextureAccess; // "write-only", "read-only", or "read-write"
     textures: Array<WebGPUBindingInfo>;
     sampleType?: GPUTextureSampleType; // not used if the texture is a storage texture
 }
@@ -234,6 +235,10 @@ export class WebGPUShaderProcessingContext implements _IShaderProcessingContext 
         this._attributeNextLocation += (TypeToLocationSize[dataType] ?? 1) * (arrayLength || 1);
 
         return index;
+    }
+
+    public get varyingNextLocation(): number {
+        return this._varyingNextLocation;
     }
 
     public getVaryingNextLocation(dataType: string, arrayLength: number = 0): number {

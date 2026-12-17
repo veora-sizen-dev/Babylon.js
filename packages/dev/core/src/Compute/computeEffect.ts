@@ -1,15 +1,15 @@
 import { Logger } from "../Misc/logger";
-import type { Nullable } from "../types";
+import { type Nullable } from "../types";
 import { Observable } from "../Misc/observable";
-import type { IComputePipelineContext } from "./IComputePipelineContext";
+import { type IComputePipelineContext } from "./IComputePipelineContext";
 import { GetDOMTextContent, IsWindowObjectExist } from "../Misc/domManagement";
 import { Finalize, Initialize, PreProcess } from "../Engines/Processors/shaderProcessor";
-import type { _IProcessingOptions } from "../Engines/Processors/shaderProcessingOptions";
+import { type _IProcessingOptions } from "../Engines/Processors/shaderProcessingOptions";
 import { ShaderStore } from "../Engines/shaderStore";
 import { ShaderLanguage } from "../Materials/shaderLanguage";
 
-import type { AbstractEngine } from "../Engines/abstractEngine";
-import type { ComputeCompilationMessages } from "../Engines/Extensions/engine.computeShader";
+import { type AbstractEngine } from "../Engines/abstractEngine";
+import { type ComputeCompilationMessages } from "../Engines/Extensions/engine.computeShader";
 import { _RetryWithInterval } from "core/Misc/timingTools";
 
 /**
@@ -60,6 +60,16 @@ export interface IComputeEffectCreationOptions {
      * If provided, will be called with the shader code so that this code can be updated before it is compiled by the GPU
      */
     processFinalCode?: Nullable<(code: string) => string>;
+    /**
+     * If true, the engine should create an explicit pipeline layout for the compute effect instead of using an automatic layout.
+     */
+    useExplicitComputePipelineLayout?: boolean;
+    /**
+     * Applies only to the caller that creates the cached compute effect. If true, the effect releases that caller's
+     * `onCompiled` and `onError` callbacks after the first successful or failed compilation. By default, they also run on recompilation.
+     * Callers that reuse a cached effect receive only the current compilation result, regardless of this setting.
+     */
+    releaseCallbacksOnSettle?: boolean;
 }
 
 /**
@@ -115,6 +125,7 @@ export class ComputeEffect {
     private _engine: AbstractEngine;
     private _isReady = false;
     private _compilationError = "";
+    private _creationCallbacks: Nullable<Pick<IComputeEffectCreationOptions, "onCompiled" | "onError">> = null;
     /** @internal */
     public _key: string = "";
     private _computeSourceCodeOverride: string = "";
@@ -122,6 +133,8 @@ export class ComputeEffect {
     public _pipelineContext: Nullable<IComputePipelineContext> = null;
     /** @internal */
     public _computeSourceCode: string = "";
+    /** @internal */
+    public _useExplicitComputePipelineLayout = false;
     private _rawComputeSourceCode: string = "";
     private _entryPoint: string;
     private _shaderLanguage = ShaderLanguage.WGSL;
@@ -144,9 +157,17 @@ export class ComputeEffect {
         this.uniqueId = ComputeEffect._UniqueIdSeed++;
 
         this.defines = options.defines ?? "";
-        this.onError = options.onError;
-        this.onCompiled = options.onCompiled;
+        const { onError, onCompiled } = options;
+        if (options.releaseCallbacksOnSettle) {
+            this._creationCallbacks = { onCompiled, onError };
+            this._installCreationCallback("onCompiled");
+            this._installCreationCallback("onError");
+        } else {
+            this.onCompiled = onCompiled;
+            this.onError = onError;
+        }
         this._entryPoint = options.entryPoint ?? "main";
+        this._useExplicitComputePipelineLayout = !!options.useExplicitComputePipelineLayout;
 
         this._shaderStore = ShaderStore.GetShadersStore(this._shaderLanguage);
         this._shaderRepository = ShaderStore.GetShadersRepository(this._shaderLanguage);
@@ -158,9 +179,9 @@ export class ComputeEffect {
 
         if (typeof baseName === "string") {
             computeSource = baseName;
-        } else if (baseName.computeSource) {
+        } else if (typeof baseName.computeSource === "string") {
             computeSource = "source:" + baseName.computeSource;
-        } else if (baseName.computeElement) {
+        } else if (typeof baseName.computeElement === "string") {
             computeSource = hostDocument?.getElementById(baseName.computeElement) || baseName.computeElement;
         } else {
             computeSource = baseName.compute || baseName;
@@ -407,9 +428,9 @@ export class ComputeEffect {
                 }
                 this._compilationError = "";
                 this._isReady = true;
-                if (this.onCompiled) {
-                    this.onCompiled(this);
-                }
+                const onCompiled = this.onCompiled;
+                this._creationCallbacks = null;
+                onCompiled?.call(this, this);
                 this.onCompileObservable.notifyObservers(this);
                 this.onCompileObservable.clear();
 
@@ -428,6 +449,19 @@ export class ComputeEffect {
             }
             this._processCompilationErrors(err, previousPipelineContext);
         }
+    }
+
+    // Cache hits compare the public handler by identity. Expose the original callback until settlement or
+    // an explicit assignment, which restores a normal persistent field even when the same function is assigned.
+    private _installCreationCallback(name: "onCompiled" | "onError") {
+        Object.defineProperty(this, name, {
+            configurable: true,
+            enumerable: true,
+            get: () => this._creationCallbacks?.[name] ?? null,
+            set: (value: ComputeEffect[typeof name]) => {
+                Object.defineProperty(this, name, { configurable: true, enumerable: true, writable: true, value });
+            },
+        });
     }
 
     private _processCompilationErrors(e: ComputeCompilationMessages | string, previousPipelineContext: Nullable<IComputePipelineContext> = null) {
@@ -476,9 +510,9 @@ export class ComputeEffect {
             this._isReady = true;
         }
 
-        if (this.onError) {
-            this.onError(this, this._compilationError);
-        }
+        const onError = this.onError;
+        this._creationCallbacks = null;
+        onError?.call(this, this, this._compilationError);
         this.onErrorObservable.notifyObservers(this);
     }
 

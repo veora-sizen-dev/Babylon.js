@@ -1,8 +1,7 @@
 /* eslint-disable jsdoc/require-jsdoc */
 import { Logger } from "@dev/core";
-import type { GlobalState } from "../globalState";
-import { PackSnippetData } from "./snippet";
-import type { V2Manifest, ExtraSnippetOptions } from "./snippet";
+import { type GlobalState } from "../globalState";
+import { PackSnippetData, type V2Manifest, type ExtraSnippetOptions } from "./snippet";
 import { Utilities } from "./utilities";
 
 declare let JSZip: any;
@@ -199,10 +198,14 @@ export function ReadLastLocal(globalState: GlobalState): string | undefined {
     return bundle.lastLocal;
 }
 export function WriteLastLocal(globalState: GlobalState, extraSnippetOptions: ExtraSnippetOptions = {}) {
+    if (globalState.unsupportedPlaygroundDocument) {
+        return;
+    }
     const token = GetDefaultToken(globalState);
     const bundle = LoadBundleForToken(token);
     bundle.lastLocal = PackSnippetData(globalState, extraSnippetOptions);
     StoreBundleForToken(token, bundle);
+    return bundle.lastLocal;
 }
 
 export function RemoveFileRevisionForToken(globalState: GlobalState, token: string, index: number) {
@@ -218,6 +221,9 @@ export function RemoveFileRevisionForToken(globalState: GlobalState, token: stri
 }
 
 export function AddFileRevision(globalState: GlobalState, manifest: V2Manifest) {
+    if (globalState.unsupportedPlaygroundDocument) {
+        return;
+    }
     const token = GetDefaultToken(globalState);
     const bundle = LoadBundleForToken(token);
     const revisions = bundle.revisions ?? [];

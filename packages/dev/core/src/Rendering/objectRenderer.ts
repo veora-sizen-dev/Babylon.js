@@ -1,17 +1,19 @@
-import type {
-    Nullable,
-    Immutable,
-    Camera,
-    Scene,
-    AbstractMesh,
-    SubMesh,
-    Material,
-    IParticleSystem,
-    InstancedMesh,
-    BoundingBox,
-    BoundingBoxRenderer,
-    AbstractEngine,
-    ClusteredLightContainer,
+import {
+    type Nullable,
+    type Immutable,
+    type Camera,
+    type Scene,
+    type AbstractMesh,
+    type SubMesh,
+    type Material,
+    type IParticleSystem,
+    type InstancedMesh,
+    type BoundingBox,
+    type BoundingBoxRenderer,
+    type AbstractEngine,
+    type ClusteredLightContainer,
+    type Mesh,
+    type ISpriteManager,
 } from "core/index";
 import { UniformBuffer } from "../Materials/uniformBuffer";
 import { Observable } from "../Misc/observable";
@@ -103,6 +105,13 @@ export class ObjectRenderer {
      * Note that the particle systems are rendered only if renderParticles is set to true.
      */
     public particleSystemList: Nullable<Array<IParticleSystem>> = null;
+
+    /**
+     * Define the list of sprite managers to render. If not provided, will render all the sprite managers of the scene.
+     * An empty array will render no sprite managers.
+     * Note that the sprite managers are rendered only if renderSprites is set to true.
+     */
+    public spriteManagerList: Nullable<Array<ISpriteManager>> = null;
 
     /**
      * Use this function to overload the renderList array at rendering time.
@@ -238,12 +247,18 @@ export class ObjectRenderer {
     ) => void;
 
     /**
-     * An event triggered before rendering the objects
+     * An event triggered before rendering the objects.
+     * Note: This observable is also triggered during readiness checks (e.g. when calling scene.isReady()),
+     * in which case the render target is not bound to the output. Observers should avoid performing
+     * GPU state changes (such as clearing or modifying the framebuffer) unless the render target is actually bound.
      */
     public readonly onBeforeRenderObservable = new Observable<number>();
 
     /**
-     * An event triggered after rendering the objects
+     * An event triggered after rendering the objects.
+     * Note: This observable is also triggered during readiness checks (e.g. when calling scene.isReady()),
+     * in which case the render target is not bound to the output. Observers should avoid performing
+     * GPU state changes (such as clearing or modifying the framebuffer) unless the render target is actually bound.
      */
     public readonly onAfterRenderObservable = new Observable<number>();
 
@@ -279,6 +294,12 @@ export class ObjectRenderer {
     public _waitingRenderList?: string[];
     protected _currentRefreshId = -1;
     protected _refreshRate = 1;
+    /**
+     * From a shouldRender() that returned true to the end of that rendering (finishRender): a rendering its scheduler asked for (the
+     * scene's frame, the frame graph), which asks again in the next frames
+     * @internal
+     */
+    public _renderScheduled = false;
     protected _currentApplyByPostProcessSetting = false;
     protected _activeMeshes = new SmartArray<AbstractMesh>(256);
     protected _activeBoundingBoxes = new SmartArray<BoundingBox>(32);
@@ -377,6 +398,10 @@ export class ObjectRenderer {
     /** @internal */
     public _isFrozen = false;
 
+    // the count of the bit of the rendering manager (scene._releasedSubMeshCounts) when its queues were last filled or completed
+    private _releasedSubMeshCount = 0;
+    private _frozenDerivedStateDirty = false;
+
     /** @internal */
     public _freezeActiveMeshesCancel: Nullable<() => void> = null;
 
@@ -388,13 +413,33 @@ export class ObjectRenderer {
             },
             () => {
                 this._freezeActiveMeshesCancel = null;
+                if (!this._isFrozen) {
+                    // the evaluation records the mesh it draws for each mesh it activates (see RenderingManager._freezeQueues)
+                    this._renderingManager._recordsEvaluation = true;
+                    // a render of its own: the instances it activates are not added to those the last frame registered
+                    // (Mesh._registerInstanceForRenderId), while sibling frame-graph renderers freezing together share
+                    // the same fresh renderId so mono-storage meshes (WebGL2) keep instances from every camera's renderer.
+                    const freezeRenderId = this._scene._frameGraphFreezeRenderId;
+                    if (freezeRenderId === -1 || this._scene.getRenderId() !== freezeRenderId) {
+                        this._scene.incrementRenderId();
+                        if (this._scene.frameGraph) {
+                            this._scene._frameGraphFreezeRenderId = this._scene.getRenderId();
+                        }
+                    }
+                    try {
+                        this._prepareRenderingManager(0, true);
+                    } catch (e) {
+                        this._renderingManager._unfreezeQueues();
+                        throw e;
+                    }
+                    this._renderingManager._freezeQueues(this._activeMeshes);
+                    this._isFrozen = true;
+                }
                 if (freezeMeshes) {
                     for (let index = 0; index < this._activeMeshes.length; index++) {
                         this._activeMeshes.data[index]._freeze();
                     }
                 }
-                this._prepareRenderingManager(0, true);
-                this._isFrozen = true;
             },
             (err, isTimeout) => {
                 this._freezeActiveMeshesCancel = null;
@@ -423,6 +468,8 @@ export class ObjectRenderer {
         for (let index = 0; index < this._activeMeshes.length; index++) {
             this._activeMeshes.data[index]._unFreeze();
         }
+        this._renderingManager._unfreezeQueues();
+        this._frozenDerivedStateDirty = false;
         this._isFrozen = false;
     }
 
@@ -494,10 +541,16 @@ export class ObjectRenderer {
         ubo.addUniform("view", 16);
         ubo.addUniform("projection", 16);
         ubo.addUniform("vEyePosition", 4);
+        ubo.addUniform("inverseProjection", 16);
+        // the temporal data of the view, for WGSL shaders (see Scene.finalizeSceneUbo)
+        if (engine.isWebGPU) {
+            ubo.addUniform("previousViewProjection", 16);
+            ubo.addUniform("taaJitter", 2);
+        }
         return ubo;
     }
 
-    private _getSceneUBO(): UniformBuffer {
+    private _getSceneUBO(camera: Nullable<Camera>): UniformBuffer {
         if (this._currentFrameId !== this._engine.frameId) {
             this._currentSceneUBOIndex = 0;
             this._currentFrameId = this._engine.frameId;
@@ -508,8 +561,9 @@ export class ObjectRenderer {
             this._sceneUBOIsMultiview = [];
         }
 
-        const activeRenderTarget = this._engine._currentRenderTarget;
-        const isMultiview = !!(activeRenderTarget && activeRenderTarget.texture?.isMultiview) || !!(this._scene as any)._multiviewSceneUboIsActive;
+        // the layout the materials are compiled for: multiview when the camera of the pass renders both eyes at once (see PrepareDefinesForMultiview)
+        const output = camera?.outputRenderTarget;
+        const isMultiview = !!output && output.getViewCount() > 1;
 
         // Check if we have enough UBOs or if the current one is compatible
         if (this._currentSceneUBOIndex >= this._sceneUBOs.length) {
@@ -552,9 +606,30 @@ export class ObjectRenderer {
     /**
      * Indicates if the renderer should render the current frame.
      * The output is based on the specified refresh rate.
+     * When snapshot rendering is active, this always returns true to ensure render pass
+     * topology stays consistent between the recording frame and playback frames.
+     * While mesh draws wait for their pipelines (WebGPU asynchronous pipeline creation), a renderer
+     * refreshed every N frames renders in every frame, up to the frame in which those meshes are drawn
+     * again (two frames after the last wait: that recovery frame included), so that it shows them in the
+     * same frames as the other passes. Every such renderer of the engine does, including one that does not
+     * draw the meshes that wait. Only a rendering it asks for lets them wait (see render).
      * @returns true if the renderer should render the current frame
      */
     public shouldRender(): boolean {
+        this._renderScheduled = this._isRenderDue();
+        return this._renderScheduled;
+    }
+
+    private _isRenderDue(): boolean {
+        if (this._engine.snapshotRendering) {
+            // When snapshot rendering is active (recording or playing), we must always render
+            // to ensure the number of render passes stays consistent between the recording frame
+            // and all playback frames. If a render target is skipped during recording but not
+            // during playback (or vice versa), the recorded bundle list indices become misaligned,
+            // causing visual artifacts such as flickering.
+            return true;
+        }
+
         if (this._currentRefreshId === -1) {
             // At least render once
             this._currentRefreshId = 1;
@@ -567,7 +642,8 @@ export class ObjectRenderer {
         }
 
         this._currentRefreshId++;
-        return false;
+        // a mesh is drawn again two frames after its last wait (see AbstractEngine._lastPipelineWaitFrameId)
+        return this.refreshRate > 1 && this._engine._lastPipelineWaitFrameId >= this._engine.frameId - 2;
     }
 
     /**
@@ -578,11 +654,18 @@ export class ObjectRenderer {
      */
     public isReadyForRendering(viewportWidth: number, viewportHeight: number): boolean {
         this.prepareRenderList();
+
+        // no draw: the view histories must not advance
+        const viewHistoryIsReadOnly = this._scene._viewHistoryIsReadOnly;
+        this._scene._viewHistoryIsReadOnly = true;
+
         this.initRender(viewportWidth, viewportHeight);
 
         const isReady = this._checkReadiness();
 
         this.finishRender();
+
+        this._scene._viewHistoryIsReadOnly = viewHistoryIsReadOnly;
 
         return isReady;
     }
@@ -635,6 +718,8 @@ export class ObjectRenderer {
 
     private _defaultRenderListPrepared: boolean;
     private _currentSceneCamera: Nullable<Camera> = null;
+    private _currentTransformIsStereo = false;
+    private _currentViewPassId = Constants.RENDERPASS_MAIN;
 
     /**
      * This method makes sure everything is setup before "render" can be called
@@ -645,11 +730,14 @@ export class ObjectRenderer {
         const camera: Nullable<Camera> = this.activeCamera ?? this._scene.activeCamera;
 
         this._currentSceneCamera = this._scene.activeCamera;
+        // the pass sets the matrices of a single view: the views of a multiview camera are set again after it
+        this._currentTransformIsStereo = this._scene._transformIsStereo;
 
         if (this._useUBO) {
-            this._currentSceneUBO = this._scene.getSceneUniformBuffer();
-            this._currentSceneUBO.unbindEffect();
-            this._scene.setSceneUniformBuffer(this._getSceneUBO());
+            // the UBO the pass replaces (restored by finishRender) is the one of single views: the multiview UBO keeps its own slot
+            this._currentSceneUBO = this._scene._singleViewSceneUbo;
+            this._scene.getSceneUniformBuffer().unbindEffect();
+            this._scene.setSceneUniformBuffer(this._getSceneUBO(camera));
         }
 
         this.onInitRenderingObservable.notifyObservers(this);
@@ -658,9 +746,14 @@ export class ObjectRenderer {
             if (!this.dontSetTransformationMatrix) {
                 this._scene.setTransformMatrix(camera.getViewMatrix(), camera.getProjectionMatrix(true));
             }
-            this._scene.activeCamera = camera;
+            // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged for this internal render pass.
+            this._scene._activeCamera = camera;
             this._engine.setViewport(camera.rigParent ? camera.rigParent.viewport : camera.viewport, viewportWidth, viewportHeight);
         }
+
+        // the cameras keep a view history per object renderer
+        this._currentViewPassId = this._scene._viewPassId;
+        this._scene._viewPassId = this.renderPassId;
 
         if (this._useUBO) {
             this._scene.finalizeSceneUbo();
@@ -673,19 +766,26 @@ export class ObjectRenderer {
      * This method must be called after the "render" call(s), to complete the rendering process.
      */
     public finishRender() {
+        this._renderScheduled = false;
         const scene = this._scene;
 
         if (this._useUBO) {
             this._scene.setSceneUniformBuffer(this._currentSceneUBO);
         }
 
+        this._scene._viewPassId = this._currentViewPassId;
+
         if (this._disableImageProcessing) {
             scene.imageProcessingConfiguration._applyByPostProcess = this._currentApplyByPostProcessSetting;
         }
 
-        scene.activeCamera = this._currentSceneCamera;
+        // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged for this internal render pass.
+        scene._activeCamera = this._currentSceneCamera;
         if (this._currentSceneCamera) {
-            if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
+            if (this._currentTransformIsStereo) {
+                // both views, their UBO and the frustum covering both eyes
+                scene.updateTransformMatrix();
+            } else if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
                 scene.setTransformMatrix(this._currentSceneCamera.getViewMatrix(), this._currentSceneCamera.getProjectionMatrix(true));
             }
             this._engine.setViewport(this._currentSceneCamera.viewport);
@@ -698,56 +798,95 @@ export class ObjectRenderer {
 
     /**
      * Renders all the objects (meshes, particles systems, sprites) to the currently bound render target texture.
+     * Its mesh draws may wait for their pipelines (WebGPU asynchronous pipeline creation) only in a rendering that shouldRender() asked
+     * for: any other rendering, as one with REFRESHRATE_RENDER_ONCE, draws every mesh.
      * @param passIndex defines the pass index to use (default: 0)
      * @param skipOnAfterRenderObservable defines a flag to skip raising the onAfterRenderObservable
      */
     public render(passIndex = 0, skipOnAfterRenderObservable = false): void {
+        if (this._renderScheduled && this.refreshRate !== ObjectRenderer.REFRESHRATE_RENDER_ONCE) {
+            this._render(passIndex, skipOnAfterRenderObservable);
+            return;
+        }
+        // rendered once (REFRESHRATE_RENDER_ONCE, or a direct call that no shouldRender() asked for, from an observer of the scene's
+        // frame say): every mesh is drawn in this rendering, none waits for its pipeline (asynchronous pipeline creation), since nothing
+        // renders it again
+        const engine = this._engine;
+        const drawsMayWait = engine._drawsMayWait;
+        engine._drawsMayWait = false;
+        engine._renderingOnce++;
+        try {
+            this._render(passIndex, skipOnAfterRenderObservable);
+        } finally {
+            engine._renderingOnce--;
+            engine._drawsMayWait = drawsMayWait;
+        }
+    }
+
+    private _render(passIndex: number, skipOnAfterRenderObservable: boolean): void {
         const currentRenderPassId = this._engine.currentRenderPassId;
 
         this._engine.currentRenderPassId = this._renderPassIds[passIndex];
+        try {
+            this.onBeforeRenderObservable.notifyObservers(passIndex);
 
-        this.onBeforeRenderObservable.notifyObservers(passIndex);
+            const fastPath = this._engine.snapshotRendering && this._engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
 
-        const fastPath = this._engine.snapshotRendering && this._engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
+            if (!fastPath) {
+                const currentRenderList = this._prepareRenderingManager(passIndex);
 
-        if (!fastPath) {
-            const currentRenderList = this._prepareRenderingManager(passIndex);
+                // The cast to "any" is to avoid an error in ES6 in case you don't import outlineRenderer
+                const outlineRenderer = (this._scene as any).getOutlineRenderer?.();
+                const outlineRendererIsEnabled = outlineRenderer?.enabled;
 
-            // The cast to "any" is to avoid an error in ES6 in case you don't import outlineRenderer
-            const outlineRenderer = (this._scene as any).getOutlineRenderer?.();
-            const outlineRendererIsEnabled = outlineRenderer?.enabled;
+                if (outlineRenderer) {
+                    outlineRenderer.enabled = this.enableOutlineRendering;
+                }
 
-            if (outlineRenderer) {
-                outlineRenderer.enabled = this.enableOutlineRendering;
+                try {
+                    this.onBeforeRenderingManagerRenderObservable.notifyObservers(passIndex);
+
+                    // Scope the renderer's refreshed batch selection and (when opaque edges can render) shared-edge instances
+                    // to its draw without allocating on steady frames
+                    const includeSharedEdges = !this.customRenderFunction && this.renderOpaqueMeshes;
+                    const frozenDrawDepth = this._scene._activeMeshesFrozen && this._isFrozen ? this._renderingManager._pushFrozenDrawState(includeSharedEdges) : -1;
+                    try {
+                        this._renderingManager.render(
+                            this.customRenderFunction,
+                            currentRenderList,
+                            this.renderParticles,
+                            this.renderSprites,
+                            this.renderDepthOnlyMeshes,
+                            this.renderOpaqueMeshes,
+                            this.renderAlphaTestMeshes,
+                            this.renderTransparentMeshes,
+                            this.customRenderTransparentSubMeshes,
+                            this.spriteManagerList
+                        );
+                    } finally {
+                        if (frozenDrawDepth >= 0) {
+                            this._renderingManager._popFrozenDrawState(frozenDrawDepth);
+                        }
+                    }
+                    this.onAfterRenderingManagerRenderObservable.notifyObservers(passIndex);
+                } finally {
+                    if (outlineRenderer) {
+                        outlineRenderer.enabled = outlineRendererIsEnabled;
+                    }
+                }
+            } else {
+                this.onFastPathRenderObservable.notifyObservers(passIndex);
+                // the engine plays the draws it recorded: only the clears it recorded between the rendering groups are left to issue,
+                // after the initial clear of a render target, which an observer above issues
+                this._engine._issueRenderingGroupClearsAgain();
             }
 
-            this.onBeforeRenderingManagerRenderObservable.notifyObservers(passIndex);
-
-            this._renderingManager.render(
-                this.customRenderFunction,
-                currentRenderList,
-                this.renderParticles,
-                this.renderSprites,
-                this.renderDepthOnlyMeshes,
-                this.renderOpaqueMeshes,
-                this.renderAlphaTestMeshes,
-                this.renderTransparentMeshes,
-                this.customRenderTransparentSubMeshes
-            );
-            this.onAfterRenderingManagerRenderObservable.notifyObservers(passIndex);
-
-            if (outlineRenderer) {
-                outlineRenderer.enabled = outlineRendererIsEnabled;
+            if (!skipOnAfterRenderObservable) {
+                this.onAfterRenderObservable.notifyObservers(passIndex);
             }
-        } else {
-            this.onFastPathRenderObservable.notifyObservers(passIndex);
+        } finally {
+            this._engine.currentRenderPassId = currentRenderPassId;
         }
-
-        if (!skipOnAfterRenderObservable) {
-            this.onAfterRenderObservable.notifyObservers(passIndex);
-        }
-
-        this._engine.currentRenderPassId = currentRenderPassId;
     }
 
     /** @internal */
@@ -805,6 +944,46 @@ export class ObjectRenderer {
                     returnValue = false;
                     continue;
                 }
+
+                let edgesRenderer = mesh._edgesRenderer;
+                let useInstances = mesh.hasThinInstances;
+                if (mesh.isAnInstance) {
+                    const sourceMesh = (mesh as InstancedMesh).sourceMesh;
+                    if (sourceMesh.edgesShareWithInstances && sourceMesh._edgesRenderer?.isEnabled) {
+                        edgesRenderer = sourceMesh._edgesRenderer;
+                        useInstances = true;
+                    }
+                } else if (mesh.hasInstances && (mesh as Mesh).edgesShareWithInstances) {
+                    useInstances = true;
+                }
+                if (!this.customRenderFunction && this.renderOpaqueMeshes && edgesRenderer?.isEnabled) {
+                    if (!edgesRenderer.isReady(useInstances)) {
+                        returnValue = false;
+                    }
+                }
+            }
+
+            if (this.renderParticles && scene.particlesEnabled) {
+                const particleSystems = this.particleSystemList || scene.particleSystems;
+                for (const particleSystem of particleSystems) {
+                    if (!particleSystem.isReady()) {
+                        returnValue = false;
+                    }
+                }
+            }
+
+            if (this.renderSprites && scene.spritesEnabled) {
+                const spriteManagers = this.spriteManagerList || scene.spriteManagers;
+                if (spriteManagers) {
+                    for (const spriteManager of spriteManagers) {
+                        if (scene.activeCamera && (spriteManager.layerMask & scene.activeCamera.layerMask) === 0) {
+                            continue;
+                        }
+                        if (spriteManager.isReady && !spriteManager.isReady()) {
+                            returnValue = false;
+                        }
+                    }
+                }
             }
 
             this.onAfterRenderObservable.notifyObservers(passIndex);
@@ -812,13 +991,6 @@ export class ObjectRenderer {
             if (numPasses > 1) {
                 scene.incrementRenderId();
                 scene.resetCachedMaterial();
-            }
-        }
-
-        const particleSystems = this.particleSystemList || scene.particleSystems;
-        for (const particleSystem of particleSystems) {
-            if (!particleSystem.isReady()) {
-                returnValue = false;
             }
         }
 
@@ -867,6 +1039,14 @@ export class ObjectRenderer {
         const boundingBoxRenderer = (scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
 
         if (scene._activeMeshesFrozen && this._isFrozen) {
+            const released = scene._releasedSubMeshCounts[this._renderingManager._releaseBit];
+            if (this._releasedSubMeshCount !== released) {
+                // -1 while replacements wait for the readiness check: the queues are refreshed again at the next start
+                this._releasedSubMeshCount = this._dispatchReplacementSubMeshes() ? -1 : released;
+            }
+            if (this._frozenDerivedStateDirty) {
+                this._rebuildFrozenBoundingBoxes();
+            }
             this._renderingManager.resetSprites();
 
             if (this.enableBoundingBoxRendering && boundingBoxRenderer) {
@@ -880,6 +1060,8 @@ export class ObjectRenderer {
             return currentRenderList;
         }
 
+        this._releasedSubMeshCount = scene._releasedSubMeshCounts[this._renderingManager._releaseBit];
+        this._frozenDerivedStateDirty = false;
         this._renderingManager.reset();
         this._activeMeshes.reset();
         this._activeBoundingBoxes.reset();
@@ -892,6 +1074,7 @@ export class ObjectRenderer {
         if (this.renderMeshes) {
             const sceneRenderId = scene.getRenderId();
             const currentFrameId = scene.getFrameId();
+            const recordsEvaluation = this._renderingManager._recordsEvaluation;
             for (let meshIndex = 0; meshIndex < currentRenderListLength; meshIndex++) {
                 const mesh = currentRenderList[meshIndex];
 
@@ -944,6 +1127,9 @@ export class ObjectRenderer {
 
                     if (mesh.isEnabled() && mesh.isVisible && mesh.subMeshes && !isMasked) {
                         this._activeMeshes.push(mesh);
+                        if (recordsEvaluation) {
+                            this._renderingManager._recordRendered(meshToRender, this._activeMeshes.length - 1);
+                        }
                         meshToRender._internalAbstractMeshDataInfo._wasActiveLastFrame = true;
 
                         if (meshToRender !== mesh) {
@@ -952,7 +1138,7 @@ export class ObjectRenderer {
 
                         this.enableBoundingBoxRendering && boundingBoxRenderer && boundingBoxRenderer._preActiveMesh(mesh);
 
-                        if (mesh._activate(sceneRenderId, true) && mesh.subMeshes.length) {
+                        if (mesh._activate(sceneRenderId, true, meshToRender !== mesh ? meshToRender : undefined) && mesh.subMeshes.length) {
                             if (!mesh.isAnInstance) {
                                 meshToRender._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = false;
                             } else {
@@ -1002,6 +1188,130 @@ export class ObjectRenderer {
         }
 
         return currentRenderList;
+    }
+
+    // A submesh the frozen queues held was released by its mesh (SubMesh.dispose). Each mesh that lost entries is evaluated again as
+    // _prepareRenderingManager evaluates it, for each source of the frozen evaluation that drew it (RenderingManager._firstSourceOf) and that
+    // the readiness check accepts; the manager puts what it dispatches at the place of its source in the queues. The other meshes are not
+    // checked or evaluated again. A disposed mesh leaves the list. The bounding boxes shown are those of the list and of the entries of the
+    // queues. Returns true while replacements wait for the readiness check.
+    private _dispatchReplacementSubMeshes(): boolean {
+        const manager = this._renderingManager;
+        const activeMeshes = this._activeMeshes;
+        let kept = 0;
+        for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
+            const mesh = activeMeshes.data[meshIndex];
+            if (!mesh.isDisposed()) {
+                activeMeshes.data[kept++] = mesh;
+            }
+        }
+        for (let meshIndex = kept; meshIndex < activeMeshes.length; meshIndex++) {
+            activeMeshes.data[meshIndex] = null as any;
+        }
+        activeMeshes.length = kept;
+        if (!manager._beginReplacement()) {
+            return false;
+        }
+
+        const meshes = manager._replacedMeshes;
+        let evalFailed = false;
+        let hasRebuildError = false;
+        let rebuildError: unknown;
+        try {
+            for (let index = 0; index < meshes.length; index++) {
+                const mesh = meshes[index];
+                const first = mesh.isDisposed() ? -1 : manager._firstSourceOf(mesh);
+                let drawn = false;
+                for (let source = first; source !== -1; source = manager._nextSourceOf(source)) {
+                    const sourceMesh = manager._sourceAt(source);
+                    let ready = false;
+                    if (sourceMesh) {
+                        drawn = true;
+                        // the readiness of each source, as _prepareRenderingManager checks it
+                        ready = this.customIsReadyFunction ? this.customIsReadyFunction(sourceMesh, this.refreshRate, false) : sourceMesh.isReady(this.refreshRate === 0);
+                        if (!ready) {
+                            this.resetRefreshCounter();
+                        }
+                    }
+                    manager._setSourceReady(source, ready);
+                }
+                if (!manager._beginMeshReplacement(mesh)) {
+                    if (!drawn) {
+                        manager._replaceMesh(mesh);
+                    }
+                    continue;
+                }
+                // the bounds the distance keys of the queues read
+                RenderingManager._SyncReplacementBounds(mesh);
+                let drawsItself = false;
+                for (let source = first; source !== -1; source = manager._nextSourceOf(source)) {
+                    const sourceMesh = manager._isSourceAccepted(source) ? manager._sourceAt(source) : null;
+                    if (!sourceMesh) {
+                        continue;
+                    }
+                    // the batch of the mesh draws the accepted sources only: the mesh itself, a level of detail for its master, the instances
+                    if (sourceMesh === mesh || !sourceMesh.isAnInstance) {
+                        drawsItself = true;
+                    } else {
+                        manager._addFrozenInstance(mesh, sourceMesh);
+                    }
+                    const subMeshes = mesh.subMeshes;
+                    for (let subIndex = 0; subMeshes && subIndex < subMeshes.length; subIndex++) {
+                        const subMesh = subMeshes[subIndex];
+                        if (manager._claimReplacement(subMesh, source)) {
+                            // the claim decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
+                            const wasDispatched = subMesh._wasDispatched;
+                            subMesh._wasDispatched = false;
+                            manager.dispatch(subMesh, mesh);
+                            subMesh._wasDispatched ||= wasDispatched;
+                        }
+                    }
+                }
+                manager._endMeshReplacement(mesh, drawsItself, true);
+            }
+        } catch (error) {
+            evalFailed = true;
+            throw error;
+        } finally {
+            // also when the evaluation throws: publish completed queue changes and their derived bounding boxes together
+            if (manager._endReplacement()) {
+                this._frozenDerivedStateDirty = true;
+                try {
+                    this._rebuildFrozenBoundingBoxes();
+                } catch (error) {
+                    if (!evalFailed) {
+                        rebuildError = error;
+                        hasRebuildError = true;
+                    }
+                }
+            }
+        }
+        if (hasRebuildError) {
+            throw rebuildError;
+        }
+        return meshes.length !== 0;
+    }
+
+    private _rebuildFrozenBoundingBoxes(): void {
+        const manager = this._renderingManager;
+        const activeMeshes = this._activeMeshes;
+        // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
+        const boundingBoxRenderer = this.enableBoundingBoxRendering ? ((this._scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>) : null;
+        if (boundingBoxRenderer) {
+            boundingBoxRenderer.reset();
+            for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
+                boundingBoxRenderer._preActiveMesh(activeMeshes.data[meshIndex]);
+            }
+            const order = manager._dispatchOrder;
+            for (let subIndex = 0; subIndex < order.length; subIndex++) {
+                boundingBoxRenderer._evaluateSubMesh(manager._dispatchSources[subIndex], order[subIndex]);
+            }
+            this._activeBoundingBoxes.reset();
+            for (let i = 0; i < boundingBoxRenderer.renderList.length; i++) {
+                this._activeBoundingBoxes.push(boundingBoxRenderer.renderList.data[i]);
+            }
+        }
+        this._frozenDerivedStateDirty = false;
     }
 
     /**
@@ -1086,6 +1396,12 @@ export class ObjectRenderer {
             }
         }
         this._sceneUBOs = undefined as any;
+
+        // a freeze waiting for readiness stops, and nothing of the frozen evaluation or of the queues stays referenced
+        this._freezeActiveMeshesCancel?.();
+        this._freezeActiveMeshesCancel = null;
+        this._renderingManager._releaseFrozenQueues();
+        this._renderingManager.freeRenderingGroups();
 
         this._scene.removeObjectRenderer(this);
     }

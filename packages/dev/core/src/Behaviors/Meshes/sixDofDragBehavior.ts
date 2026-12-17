@@ -1,11 +1,10 @@
-import type { Mesh } from "../../Meshes/mesh";
-import type { Scene } from "../../scene";
-import type { Nullable } from "../../types";
-import { Vector3, Quaternion, Matrix, TmpVectors } from "../../Maths/math.vector";
-import type { Observer } from "../../Misc/observable";
-import { Observable } from "../../Misc/observable";
+import { type Mesh } from "../../Meshes/mesh";
+import { type Scene } from "../../scene";
+import { type Nullable } from "../../types";
+import { Vector3, Quaternion, Matrix, TmpVectors } from "../../Maths/math.vector.pure";
+import { type Observer, Observable } from "../../Misc/observable";
 import { BaseSixDofDragBehavior } from "./baseSixDofDragBehavior";
-import { TransformNode } from "../../Meshes/transformNode";
+import { TransformNode } from "../../Meshes/transformNode.pure";
 import { Space } from "../../Maths/math.axis";
 
 /**
@@ -146,7 +145,7 @@ export class SixDofDragBehavior extends BaseSixDofDragBehavior {
             if (this.rotateDraggedObject) {
                 if (this.rotateAroundYOnly) {
                     // Convert change in rotation to only y axis rotation
-                    Quaternion.RotationYawPitchRollToRef(worldDeltaRotation.toEulerAngles().y, 0, 0, TmpVectors.Quaternion[0]);
+                    Quaternion.RotationYawPitchRollToRef(worldDeltaRotation._toEulerAnglesToRef(new Vector3(), true).y, 0, 0, TmpVectors.Quaternion[0]);
                 } else {
                     TmpVectors.Quaternion[0].copyFrom(worldDeltaRotation);
                 }
@@ -220,7 +219,7 @@ export class SixDofDragBehavior extends BaseSixDofDragBehavior {
                     Quaternion.FromLookDirectionLHToRef(toCamera, new Vector3(0, 1, 0), quat);
                 }
                 quat.normalize();
-                Quaternion.RotationYawPitchRollToRef(quat.toEulerAngles().y, 0, 0, TmpVectors.Quaternion[0]);
+                Quaternion.RotationYawPitchRollToRef(quat._toEulerAnglesToRef(new Vector3(), true).y, 0, 0, TmpVectors.Quaternion[0]);
                 this._targetOrientation.copyFrom(TmpVectors.Quaternion[0]);
             }
             this._startingPosition.copyFrom(this._targetPosition);

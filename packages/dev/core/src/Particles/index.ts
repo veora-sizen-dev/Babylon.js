@@ -1,4 +1,3 @@
-/* eslint-disable import/export */
 /* eslint-disable @typescript-eslint/no-restricted-imports */
 export * from "./baseParticleSystem";
 export * from "./EmitterTypes/index";
@@ -9,7 +8,6 @@ export * from "./IParticleSystem";
 export * from "./particle";
 export * from "./particleHelper";
 export * from "./particleSystem";
-import "./particleSystemComponent";
 // eslint-disable-next-line no-duplicate-imports
 export * from "./particleSystemComponent";
 export * from "./particleSystemSet";
@@ -26,3 +24,5 @@ export * from "../Shaders/particles.fragment";
 export * from "../Shaders/particles.vertex";
 export * from "../ShadersWGSL/particles.fragment";
 export * from "../ShadersWGSL/particles.vertex";
+
+import "./particleSystemComponent";

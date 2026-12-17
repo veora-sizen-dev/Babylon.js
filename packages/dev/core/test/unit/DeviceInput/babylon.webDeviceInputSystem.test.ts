@@ -1,33 +1,37 @@
 /**
- * @jest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
-jest.mock("core/Misc/logger");
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+
+vi.mock("core/Misc/logger");
 
 import { WebDeviceInputSystem } from "core/DeviceInput/webDeviceInputSystem";
 import { NullEngine, NullEngineOptions } from "core/Engines/nullEngine";
 import { Logger } from "core/Misc/logger";
 
-const mockTraceWarn = Logger.Warn as jest.Mock<any, any>;
+const mockTraceWarn = Logger.Warn as Mock;
 
 describe("WebDeviceInputSystem", () => {
     let engine: NullEngine;
     let wdis: WebDeviceInputSystem;
-    let mockOnInputChanged: jest.Mock<any, any>;
-    let mockOnDeviceConnected: jest.Mock<any, any>;
-    let mockOnDeviceDisconnected: jest.Mock<any, any>;
+    let mockOnInputChanged: Mock;
+    let mockOnDeviceConnected: Mock;
+    let mockOnDeviceDisconnected: Mock;
     let renderElement: HTMLCanvasElement;
-    let addEventListenerSpy: jest.SpyInstance;
+    let addEventListenerSpy: ReturnType<typeof vi.spyOn>;
     let raiseOnPointerDown: (evt: any) => {};
     let raiseOnPointerMove: (evt: any) => {};
     let raiseOnPointerUp: (evt: any) => {};
 
     beforeEach(() => {
         // So that GetPointerPrefix knows we are going to simulate pointer events
-        window.PointerEvent = jest.fn() as any;
+        window.PointerEvent = vi.fn() as any;
+        // Simulate a device without a fine pointer, so no mouse is connected up front.
+        vi.stubGlobal("matchMedia", undefined);
 
         renderElement = document.createElement("canvas");
-        addEventListenerSpy = jest.spyOn(renderElement, "addEventListener");
+        addEventListenerSpy = vi.spyOn(renderElement, "addEventListener");
         addEventListenerSpy.mockImplementation((type, listener) => {
             switch (type) {
                 case "pointerdown":
@@ -42,9 +46,9 @@ describe("WebDeviceInputSystem", () => {
             }
         });
 
-        mockOnInputChanged = jest.fn();
-        mockOnDeviceConnected = jest.fn();
-        mockOnDeviceDisconnected = jest.fn();
+        mockOnInputChanged = vi.fn();
+        mockOnDeviceConnected = vi.fn();
+        mockOnDeviceDisconnected = vi.fn();
 
         const nullEngineOptions = new NullEngineOptions();
         nullEngineOptions.renderingCanvas = renderElement;
@@ -56,6 +60,7 @@ describe("WebDeviceInputSystem", () => {
         wdis.dispose();
         engine.dispose();
         window.PointerEvent = undefined as any;
+        vi.unstubAllGlobals();
     });
 
     describe("when pointerdown comes before pointermove", () => {
@@ -79,7 +84,7 @@ describe("WebDeviceInputSystem", () => {
 
                     // Act
                     raiseOnPointerDown({ pointerType: "touch", button: 0, pointerId });
-                    raiseOnPointerMove({ pointerType: "touch", button: -1, pointerId });
+                    raiseOnPointerMove({ pointerType: "touch", button: -1, buttons: 1, pointerId });
                     raiseOnPointerUp({ pointerType: "touch", button: 0, pointerId });
 
                     // Assert
@@ -96,7 +101,7 @@ describe("WebDeviceInputSystem", () => {
         describe("initial pointermove", () => {
             it("should raise deviceConnected", () => {
                 // Act
-                raiseOnPointerMove({ pointerType: "touch", button: -1, pointerId: 1 });
+                raiseOnPointerMove({ pointerType: "touch", button: -1, buttons: 1, pointerId: 1 });
 
                 // Assert
                 expect(mockOnDeviceConnected).toHaveBeenCalled();
@@ -106,11 +111,11 @@ describe("WebDeviceInputSystem", () => {
         describe("subsequent pointermove", () => {
             it("should not raise deviceConnected again", () => {
                 // Arrange
-                raiseOnPointerMove({ pointerType: "touch", button: -1, pointerId: 1 });
+                raiseOnPointerMove({ pointerType: "touch", button: -1, buttons: 1, pointerId: 1 });
                 mockOnDeviceConnected.mockReset();
 
                 // Act
-                raiseOnPointerMove({ pointerType: "touch", button: -1, pointerId: 1 });
+                raiseOnPointerMove({ pointerType: "touch", button: -1, buttons: 1, pointerId: 1 });
 
                 // Assert
                 expect(mockOnDeviceConnected).not.toHaveBeenCalled();
@@ -126,7 +131,7 @@ describe("WebDeviceInputSystem", () => {
                     mockOnDeviceDisconnected.mockClear();
 
                     // Act
-                    raiseOnPointerMove({ pointerType: "touch", button: -1, pointerId });
+                    raiseOnPointerMove({ pointerType: "touch", button: -1, buttons: 1, pointerId });
                     raiseOnPointerDown({ pointerType: "touch", button: 0, pointerId });
                     raiseOnPointerUp({ pointerType: "touch", button: 0, pointerId });
 
@@ -137,6 +142,21 @@ describe("WebDeviceInputSystem", () => {
                     expect(mockOnDeviceDisconnected).toHaveBeenCalled();
                 }
             });
+        });
+    });
+
+    describe("when a touch pointer hovers without contact", () => {
+        it("should not exhaust the available touch slots", () => {
+            // Act
+            for (let pointerId = 0; pointerId < 25; pointerId++) {
+                raiseOnPointerMove({ pointerType: "touch", button: -1, buttons: 0, pointerId });
+            }
+            raiseOnPointerDown({ pointerType: "touch", button: 0, pointerId: 25 });
+
+            // Assert
+            expect(mockOnDeviceConnected).toHaveBeenCalledTimes(1);
+            expect(mockOnInputChanged).toHaveBeenCalledTimes(1);
+            expect(mockTraceWarn).not.toHaveBeenCalled();
         });
     });
 });

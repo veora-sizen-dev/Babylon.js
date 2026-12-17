@@ -5,6 +5,7 @@
 #define CUSTOM_VERTEX_BEGIN
 
 // Attributes
+#ifndef USE_VERTEX_PULLING
 attribute position: vec3f;
 #ifdef NORMAL
 attribute normal: vec3f;
@@ -16,10 +17,11 @@ attribute tangent: vec4f;
 attribute uv: vec2f;
 #endif
 #include<uvAttributeDeclaration>[2..7]
-#include<mainUVVaryingDeclaration>[1..7]
 #ifdef VERTEXCOLOR
 attribute color: vec4f;
 #endif
+#endif
+#include<mainUVVaryingDeclaration>[1..7]
 
 #include<helperFunctions>
 #include<pbrBRDFFunctions>
@@ -34,6 +36,7 @@ attribute color: vec4f;
 #include<samplerVertexDeclaration>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness)
 #include<samplerVertexDeclaration>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail)
 #include<samplerVertexDeclaration>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient)
+#include<samplerVertexDeclaration>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal)
 #include<samplerVertexDeclaration>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity)
 #include<samplerVertexDeclaration>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive)
 #include<samplerVertexDeclaration>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap)
@@ -111,6 +114,9 @@ varying vViewDepth: f32;
 #endif
 
 #include<logDepthDeclaration>
+
+#include<vertexPullingDeclaration>
+
 #define CUSTOM_VERTEX_DEFINITIONS
 
 @vertex
@@ -118,22 +124,43 @@ fn main(input : VertexInputs) -> FragmentInputs {
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
 
+#ifdef USE_VERTEX_PULLING
+    var positionUpdated: vec3f = vec3f(0.0);
+    #ifdef NORMAL
+    var normalUpdated: vec3f = vec3f(0.0);
+    #endif
+    #ifdef TANGENT
+    var tangentUpdated: vec4f = vec4f(0.0);
+    #endif
+    #ifdef UV1
+    var uvUpdated: vec2f = vec2f(0.0);
+    #endif
+    #ifdef UV2
+    var uv2Updated: vec2f = vec2f(0.0);
+    #endif
+    #ifdef VERTEXCOLOR
+    var colorUpdated: vec4f = vec4f(0.0);
+    #endif
+#else
     var positionUpdated: vec3f = vertexInputs.position;
-#ifdef NORMAL
+    #ifdef NORMAL
     var normalUpdated: vec3f = vertexInputs.normal;
-#endif
-#ifdef TANGENT
+    #endif
+    #ifdef TANGENT
     var tangentUpdated: vec4f = vertexInputs.tangent;
-#endif
-#ifdef UV1
+    #endif
+    #ifdef UV1
     var uvUpdated: vec2f = vertexInputs.uv;
-#endif
-#ifdef UV2
+    #endif
+    #ifdef UV2
     var uv2Updated: vec2f = vertexInputs.uv2;
-#endif
-#ifdef VERTEXCOLOR
+    #endif
+    #ifdef VERTEXCOLOR
     var colorUpdated: vec4f = vertexInputs.color;
+    #endif
 #endif
+
+#include<vertexPullingVertex>
 
 #include<morphTargetsVertexGlobal>
 #include<morphTargetsVertex>[0..maxSimultaneousMorphTargets]
@@ -151,11 +178,16 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #if defined(PREPASS) && ((defined(PREPASS_VELOCITY) || defined(PREPASS_VELOCITY_LINEAR)) && !defined(BONES_VELOCITY_ENABLED)
     // Compute velocity before bones computation
     vertexOutputs.vCurrentPosition = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
-    vertexOutputs.vPreviousPosition = uniforms.previousViewProjection * finalPreviousWorld * vec4f(positionUpdated, 1.0);
+    vertexOutputs.vPreviousPosition = scene.previousViewProjection * finalPreviousWorld * vec4f(positionUpdated, 1.0);
 #endif
 
+#ifdef USE_VERTEX_PULLING
+#include<bonesVertex>(vertexInputs.matricesIndices,vp_matricesIndices,vertexInputs.matricesWeights,vp_matricesWeights,vertexInputs.matricesIndicesExtra,vp_matricesIndicesExtra,vertexInputs.matricesWeightsExtra,vp_matricesWeightsExtra)
+#include<bakedVertexAnimation>(vertexInputs.matricesIndices,vp_matricesIndices,vertexInputs.matricesWeights,vp_matricesWeights,vertexInputs.matricesIndicesExtra,vp_matricesIndicesExtra,vertexInputs.matricesWeightsExtra,vp_matricesWeightsExtra)
+#else
 #include<bonesVertex>
 #include<bakedVertexAnimation>
+#endif
 
     var worldPos: vec4f = finalWorld *  vec4f(positionUpdated, 1.0);
     vertexOutputs.vPositionW =  worldPos.xyz;
@@ -245,6 +277,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
     #include<samplerVertexImplementation>(_DEFINENAME_,BASE_DIFFUSE_ROUGHNESS,_VARYINGNAME_,BaseDiffuseRoughness,_MATRIXNAME_,baseDiffuseRoughness,_INFONAME_,BaseDiffuseRoughnessInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail,_MATRIXNAME_,detail,_INFONAME_,DetailInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,AMBIENT,_VARYINGNAME_,Ambient,_MATRIXNAME_,ambient,_INFONAME_,AmbientInfos.x)
+    #include<samplerVertexImplementation>(_DEFINENAME_,BENTNORMAL,_VARYINGNAME_,BentNormal,_MATRIXNAME_,bentNormal,_INFONAME_,BentNormalInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,OPACITY,_VARYINGNAME_,Opacity,_MATRIXNAME_,opacity,_INFONAME_,OpacityInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,EMISSIVE,_VARYINGNAME_,Emissive,_MATRIXNAME_,emissive,_INFONAME_,EmissiveInfos.x)
     #include<samplerVertexImplementation>(_DEFINENAME_,LIGHTMAP,_VARYINGNAME_,Lightmap,_MATRIXNAME_,lightmap,_INFONAME_,LightmapInfos.x)

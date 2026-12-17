@@ -1,16 +1,16 @@
-import type { FactorGradient } from "core/index";
-import type { GPUParticleSystem } from "core/Particles/gpuParticleSystem";
-import type { FunctionComponent } from "react";
+import { type FactorGradient } from "core/index";
+import { type GPUParticleSystem } from "core/Particles/gpuParticleSystem";
+import { type FunctionComponent, useCallback } from "react";
 
 import { makeStyles, Subtitle2, tokens } from "@fluentui/react-components";
 import { ParticleSystem } from "core/Particles/particleSystem";
-import { useCallback } from "react";
 
 import { ButtonLine } from "shared-ui-components/fluent/hoc/buttonLine";
 import { FactorGradientList } from "shared-ui-components/fluent/hoc/gradientList";
 import { NumberInputPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/inputPropertyLine";
 import { BoundProperty } from "../boundProperty";
 import { useObservableArray } from "../../../hooks/useObservableArray";
+import { SortAndRefreshParticleGradients } from "./particleGradientUtils";
 
 const useStyles = makeStyles({
     subsection: {
@@ -104,7 +104,7 @@ export const ParticleSystemEmissionProperties: FunctionComponent<{ particleSyste
                             system.forceRefreshGradients();
                         }}
                         onChange={(_gradient: FactorGradient) => {
-                            system.forceRefreshGradients();
+                            SortAndRefreshParticleGradients(system, system.getEmitRateGradients());
                         }}
                     />
                 </>
@@ -142,7 +142,7 @@ export const ParticleSystemEmissionProperties: FunctionComponent<{ particleSyste
                             system.forceRefreshGradients();
                         }}
                         onChange={(_gradient: FactorGradient) => {
-                            system.forceRefreshGradients();
+                            SortAndRefreshParticleGradients(system, system.getVelocityGradients());
                         }}
                     />
                 </>
@@ -177,7 +177,7 @@ export const ParticleSystemEmissionProperties: FunctionComponent<{ particleSyste
                             system.forceRefreshGradients();
                         }}
                         onChange={(_gradient: FactorGradient) => {
-                            system.forceRefreshGradients();
+                            SortAndRefreshParticleGradients(system, system.getLimitVelocityGradients());
                         }}
                     />
                 </>
@@ -212,7 +212,7 @@ export const ParticleSystemEmissionProperties: FunctionComponent<{ particleSyste
                             system.forceRefreshGradients();
                         }}
                         onChange={(_gradient: FactorGradient) => {
-                            system.forceRefreshGradients();
+                            SortAndRefreshParticleGradients(system, system.getDragGradients());
                         }}
                     />
                 </>

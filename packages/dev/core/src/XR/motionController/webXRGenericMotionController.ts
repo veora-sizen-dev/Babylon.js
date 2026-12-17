@@ -1,9 +1,13 @@
-import type { IMinimalMotionControllerObject, MotionControllerHandedness, IMotionControllerLayoutMap } from "./webXRAbstractMotionController";
-import { WebXRAbstractMotionController } from "./webXRAbstractMotionController";
-import type { AbstractMesh } from "../../Meshes/abstractMesh";
-import type { Scene } from "../../scene";
-import { Mesh } from "../../Meshes/mesh";
-import { Quaternion } from "../../Maths/math.vector";
+import {
+    type IMinimalMotionControllerObject,
+    type MotionControllerHandedness,
+    type IMotionControllerLayoutMap,
+    WebXRAbstractMotionController,
+} from "./webXRAbstractMotionController";
+import { type AbstractMesh } from "../../Meshes/abstractMesh";
+import { type Scene } from "../../scene";
+import { Mesh } from "../../Meshes/mesh.pure";
+import { Quaternion } from "../../Maths/math.vector.pure";
 
 /**
  * A generic trigger-only motion controller for WebXR

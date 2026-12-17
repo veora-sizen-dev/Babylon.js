@@ -5,9 +5,9 @@
 # Triggers on PRs that touch playground, sandbox, or inspector-v2 files.
 # Builds and tests both Playground and Sandbox in parallel jobs.
 #
-# Secret variables (configure in pipeline UI):
-#   - BASIC_AUTH
-#   - DEPLOYMENT_SERVER
+# Variable groups:
+#   - BabylonJS-CI-Infrastructure
+#   - BabylonJS-Deployment (DEPLOY_TOKEN, DEPLOYMENT_SERVER)
 # =============================================================================
 
 trigger: none
@@ -22,12 +22,12 @@ pr:
             - packages/tools/sandbox/**/*.*
             - packages/dev/sharedUiComponents/**/*.*
             - "**/*playground*"
-            - packages/dev/buildTools/src/webpackTools.ts
             - "**/*sandbox*"
             - packages/dev/inspector-v2/**/*.*
 
 variables:
     - group: BabylonJS-CI-Infrastructure
+    - group: BabylonJS-Deployment
     - name: BuildName
       value: $(Build.SourceBranch)
 
@@ -45,15 +45,16 @@ jobs:
             clean: true
             fetchTags: false
 
-          - task: NodeTool@0
-            displayName: "Use Node 22.4.1"
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
             inputs:
-                versionSpec: "22.4.1"
+                version: "24.x"
 
           - task: Npm@1
-            displayName: "npm install"
+            displayName: "npm ci"
             inputs:
-                command: install
+                command: custom
+                customCommand: "ci"
 
           - template: templates/check-snapshot-exists.yml
             parameters:
@@ -145,15 +146,16 @@ jobs:
             clean: true
             fetchTags: false
 
-          - task: NodeTool@0
-            displayName: "Use Node 22.4.1"
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
             inputs:
-                versionSpec: "22.4.1"
+                version: "24.x"
 
           - task: Npm@1
-            displayName: "npm install"
+            displayName: "npm ci"
             inputs:
-                command: install
+                command: custom
+                customCommand: "ci"
 
           - template: templates/check-snapshot-exists.yml
             parameters:

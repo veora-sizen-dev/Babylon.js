@@ -1,21 +1,22 @@
-import type {
-    ISnippetServerResponse,
-    SnippetContentType,
-    SnippetResult,
-    IPlaygroundSnippetResult,
-    IDataSnippetResult,
-    IUnknownSnippetResult,
-    IPlaygroundPayload,
-    IV2Manifest,
-    TranspileFn,
-    ModuleFormat,
-    ICreateEngineOptions,
-    CreateEngineSource,
-    IRuntimeFeatures,
-    IInitializeRuntimeOptions,
+import {
+    type ISnippetServerResponse,
+    type SnippetResult,
+    type IPlaygroundSnippetResult,
+    type IUnknownSnippetResult,
+    type IPlaygroundPayload,
+    type IV2Manifest,
+    type TranspileFn,
+    type ModuleFormat,
+    type ICreateEngineOptions,
+    type CreateEngineSource,
+    type IRuntimeFeatures,
+    type IInitializeRuntimeOptions,
+    DefaultRuntimeBaseUrl,
+    RuntimeScriptPaths,
 } from "./types";
-import { DefaultRuntimeBaseUrl, RuntimeScriptPaths } from "./types";
 import { FetchSnippet, DEFAULT_SNIPPET_URL } from "./fetchSnippet";
+import { DecodeBase64ToString, DetectContentType, ParseDataPayload } from "./parseDataSnippetResponse";
+import { DocumentFormatVersion } from "./document";
 
 // -----------------------------------------------------------------------
 // Lazy-loaded TypeScript compiler (Monaco's browser-safe bundle)
@@ -28,48 +29,17 @@ import { FetchSnippet, DEFAULT_SNIPPET_URL } from "./fetchSnippet";
  */
 let CachedTsPromise: Promise<typeof import("typescript")> | null = null;
 
+// Isolated dynamic import for the Monaco bundle typed by typescriptServices.d.ts.
+async function _LoadMonacoTs(): Promise<unknown> {
+    return await import("monaco-editor/languages/features/typescript/lib/typescriptServices");
+}
+
 async function GetTypeScript(): Promise<typeof import("typescript")> {
     if (!CachedTsPromise) {
-        CachedTsPromise = import(
-            /* webpackChunkName: "typescript" */
-            "monaco-editor/esm/vs/language/typescript/lib/typescriptServices"
-            // eslint-disable-next-line github/no-then
-        ).then((m) => m.typescript);
+        // eslint-disable-next-line github/no-then
+        CachedTsPromise = (_LoadMonacoTs() as Promise<{ typescript: typeof import("typescript") }>).then((m) => m.typescript);
     }
     return await CachedTsPromise;
-}
-
-// -----------------------------------------------------------------------
-// Base-64 / Unicode helpers
-// -----------------------------------------------------------------------
-
-/**
- * Reproduced from legacy Babylon 5.x StringUtils so that older playground
- * snippets (which may have been encoded with the old encoder) still decode
- * correctly even if `DecodeBase64ToBinary` from core behaves differently.
- *
- * @param base64Data - The Base64-encoded string to decode.
- * @returns The decoded binary data as an ArrayBuffer.
- */
-function DecodeBase64ToBinaryLegacy(base64Data: string): ArrayBuffer {
-    const decoded = atob(base64Data);
-    const buf = new Uint8Array(decoded.length);
-    for (let i = 0; i < decoded.length; i++) {
-        buf[i] = decoded.charCodeAt(i);
-    }
-    return buf.buffer;
-}
-
-/**
- * Decodes a Base64-encoded UTF-8 string back to a JS string.
- * Falls back to the legacy decoder when the core helper is unavailable.
- *
- * @param base64Data - The Base64-encoded UTF-8 string.
- * @returns The decoded JavaScript string.
- */
-function DecodeBase64ToString(base64Data: string): string {
-    const bytes = new Uint8Array(DecodeBase64ToBinaryLegacy(base64Data));
-    return new TextDecoder("utf-8").decode(bytes);
 }
 
 // -----------------------------------------------------------------------
@@ -98,8 +68,6 @@ async function BuiltInTranspile(source: string, fileName: string): Promise<strin
             esModuleInterop: false,
             allowJs: true,
             sourceMap: false,
-            experimentalDecorators: true,
-            emitDecoratorMetadata: false,
             isolatedModules: true,
             strict: false,
             allowUmdGlobalAccess: true,
@@ -128,8 +96,6 @@ export function CreateTypeScriptTranspiler(tsInstance: any): TranspileFn {
                 esModuleInterop: false,
                 allowJs: true,
                 sourceMap: false,
-                experimentalDecorators: true,
-                emitDecoratorMetadata: false,
                 isolatedModules: true,
                 strict: false,
                 allowUmdGlobalAccess: true,
@@ -166,30 +132,6 @@ async function TranspileFiles(files: Record<string, string>, transpile: Transpil
     await Promise.all(transpileJobs);
     return jsFiles;
 }
-
-// -----------------------------------------------------------------------
-// JSON-payload key → content type mapping
-// -----------------------------------------------------------------------
-
-/**
- * Maps known keys that appear inside a parsed `jsonPayload` object to
- * their corresponding {@link SnippetContentType}.
- *
- * Order matters: we check the most specific keys first.
- */
-const PayloadKeyToType: ReadonlyArray<[key: string, type: SnippetContentType]> = [
-    ["nodeMaterial", "nodeMaterial"],
-    ["nodeGeometry", "nodeGeometry"],
-    ["nodeRenderGraph", "nodeRenderGraph"],
-    ["nodeParticle", "nodeParticle"],
-    ["gui", "gui"],
-    ["encodedGui", "gui"],
-    ["animations", "animation"],
-    ["animation", "animation"],
-    ["particleSystem", "particleSystem"],
-    ["spriteManager", "spriteManager"],
-    ["shaderMaterial", "shaderMaterial"],
-];
 
 // -----------------------------------------------------------------------
 // Playground helpers
@@ -280,38 +222,6 @@ function AppendLegacyExports(code: string, language: "TS" | "JS"): string {
 }
 
 // -----------------------------------------------------------------------
-// Type detection
-// -----------------------------------------------------------------------
-
-/**
- * Detects the content type of a parsed jsonPayload object by checking
- * for the presence of known keys.
- *
- * @param parsedPayload - The parsed JSON payload from the snippet server.
- * @returns The detected {@link SnippetContentType}.
- */
-function DetectContentType(parsedPayload: Record<string, unknown>): SnippetContentType {
-    // Check if it looks like a V2 playground manifest
-    if (parsedPayload.files && typeof parsedPayload.files === "object" && parsedPayload.v !== undefined) {
-        return "playground";
-    }
-
-    // Check if it has a `code` key (playground inner payload)
-    if (typeof parsedPayload.code === "string") {
-        return "playground";
-    }
-
-    // Check known data-snippet keys
-    for (const [key, type] of PayloadKeyToType) {
-        if (key in parsedPayload) {
-            return type;
-        }
-    }
-
-    return "unknown";
-}
-
-// -----------------------------------------------------------------------
 // Playground payload parsing
 // -----------------------------------------------------------------------
 
@@ -324,6 +234,10 @@ type PlaygroundParseResult = Omit<
     IPlaygroundSnippetResult,
     "createEngine" | "createScene" | "createEngineSource" | "sceneFunctionName" | "jsFiles" | "executedCode" | "moduleFormat" | "runtimeFeatures" | "initializeRuntimeAsync"
 >;
+
+function HasPlaygroundDocumentVersion(value: unknown): boolean {
+    return typeof value === "object" && value !== null && Object.getOwnPropertyDescriptor(value, "formatVersion")?.value === DocumentFormatVersion;
+}
 
 function ParsePlaygroundPayload(parsedPayload: Record<string, unknown>, snippetId: string, metadata: SnippetResult["metadata"]): PlaygroundParseResult {
     // Case 1: the parsedPayload *is* a V2 manifest (loaded from local JSON export).
@@ -352,9 +266,12 @@ function ParsePlaygroundPayload(parsedPayload: Record<string, unknown>, snippetI
         code = DecodeBase64ToString(payload.unicode);
     }
 
-    // Attempt to parse `code` as a V2 manifest JSON.
+    // Detect V3 before treating JSON files as a V2 manifest.
     try {
         const maybeV2 = JSON.parse(code);
+        if (HasPlaygroundDocumentVersion(maybeV2)) {
+            throw new PlaygroundDocumentRequiresPreviewError();
+        }
         if (maybeV2 && maybeV2.files && typeof maybeV2.files === "object") {
             const v2 = maybeV2 as IV2Manifest;
             const entry = v2.entry || (v2.language === "JS" ? "index.js" : "index.ts");
@@ -370,7 +287,10 @@ function ParsePlaygroundPayload(parsedPayload: Record<string, unknown>, snippetI
                 files: { ...v2.files },
             };
         }
-    } catch {
+    } catch (error) {
+        if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+            throw error;
+        }
         // Not a V2 manifest — treat as V1 legacy code below.
     }
 
@@ -390,54 +310,6 @@ function ParsePlaygroundPayload(parsedPayload: Record<string, unknown>, snippetI
         code: codeWithExports,
         files: { [fileName]: codeWithExports },
     };
-}
-
-// -----------------------------------------------------------------------
-// Data-snippet parsing (NME, GUI, etc.)
-// -----------------------------------------------------------------------
-
-function ParseDataPayload(
-    parsedPayload: Record<string, unknown>,
-    contentType: Exclude<SnippetContentType, "playground" | "unknown">,
-    snippetId: string,
-    metadata: SnippetResult["metadata"]
-): IDataSnippetResult {
-    let data: unknown;
-
-    switch (contentType) {
-        case "gui": {
-            // GUI can be stored in `gui` (plain) or `encodedGui` (Base64 UTF-8).
-            if (typeof parsedPayload.encodedGui === "string") {
-                data = JSON.parse(DecodeBase64ToString(parsedPayload.encodedGui));
-            } else {
-                data = typeof parsedPayload.gui === "string" ? JSON.parse(parsedPayload.gui) : parsedPayload.gui;
-            }
-            break;
-        }
-        case "animation": {
-            // `animations` (plural) contains `{ animations: [...] }`;
-            // `animation` (singular) is a single object.
-            if (typeof parsedPayload.animations === "string") {
-                data = JSON.parse(parsedPayload.animations);
-            } else if (parsedPayload.animations !== undefined) {
-                data = parsedPayload.animations;
-            } else if (typeof parsedPayload.animation === "string") {
-                data = JSON.parse(parsedPayload.animation);
-            } else {
-                data = parsedPayload.animation;
-            }
-            break;
-        }
-        default: {
-            // All other types: the value at the key is a stringified JSON or an object.
-            const key = contentType as string;
-            const raw = parsedPayload[key];
-            data = typeof raw === "string" ? JSON.parse(raw) : raw;
-            break;
-        }
-    }
-
-    return { snippetId, type: contentType, metadata, data, load: (parser?: (d: unknown) => any) => (parser ? parser(data) : data) };
 }
 
 // -----------------------------------------------------------------------
@@ -670,7 +542,7 @@ async function LoadModuleEsm(jsFiles: Record<string, string>, entryName: string,
     }
 
     const entryUrl = finalUrls[entryName] ?? Object.values(finalUrls)[0];
-    const mod = await import(/* webpackIgnore: true */ entryUrl);
+    const mod = await import(/* @vite-ignore */ entryUrl);
 
     for (const u of Object.values(finalUrls)) {
         URL.revokeObjectURL(u);
@@ -679,6 +551,124 @@ async function LoadModuleEsm(jsFiles: Record<string, string>, entryName: string,
         URL.revokeObjectURL(u);
     }
     return mod;
+}
+
+const IsWhitespace = (char: string | undefined): boolean => char !== undefined && /\s/.test(char);
+const IsLineTerminator = (char: string | undefined): boolean => char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029";
+const IsImportClauseChar = (char: string | undefined): boolean => char !== undefined && char !== '"' && char !== "'" && char !== ";" && char !== "\n";
+
+function SkipWhitespace(code: string, index: number): number {
+    while (IsWhitespace(code[index])) {
+        index++;
+    }
+    return index;
+}
+
+function LastLineTerminator(code: string, start: number, end: number): number {
+    for (let i = end - 1; i >= start; i--) {
+        if (IsLineTerminator(code[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Returns where the optional `;` and trailing whitespace of an import declaration end (just before a line
+ * terminator, or at the end of the code), or -1 if other code follows on the same line.
+ * @param code The code
+ * @param index The index right after the module specifier's closing quote
+ * @returns The end of the declaration or -1
+ */
+function FindImportDeclarationEnd(code: string, index: number): number {
+    const afterWhitespace = SkipWhitespace(code, index);
+    if (afterWhitespace === code.length) {
+        return code.length;
+    }
+    if (code[afterWhitespace] === ";") {
+        const afterSemicolon = SkipWhitespace(code, afterWhitespace + 1);
+        if (afterSemicolon === code.length) {
+            return code.length;
+        }
+        const lineEnd = LastLineTerminator(code, afterWhitespace + 1, afterSemicolon);
+        if (lineEnd !== -1) {
+            return lineEnd;
+        }
+    }
+    return LastLineTerminator(code, index, afterWhitespace);
+}
+
+/**
+ * Replaces static `import <clause> from "<spec>";` declarations, which may span lines, using forward-only scanning.
+ * Matches the same declarations as /^\s*import\s+([^"'\n;]+?)\s+from\s+["']([^"']+)["']\s*;?\s*$/gm.
+ * @param code The module code
+ * @param convert Builds the replacement for a declaration from its clause and module specifier
+ * @returns The code with the declarations replaced
+ */
+function ReplaceStaticImports(code: string, convert: (clause: string, spec: string) => string): string {
+    let result = "";
+    let copiedUntil = 0;
+    let searchFrom = 0;
+
+    while (searchFrom < code.length) {
+        const importIndex = code.indexOf("import", searchFrom);
+        if (importIndex === -1) {
+            break;
+        }
+        searchFrom = importIndex + 1;
+
+        // The declaration must start a line (possibly after whitespace, including blank lines).
+        let start = importIndex;
+        let lineStart = start === 0 || IsLineTerminator(code[start - 1]) ? start : -1;
+        while (start > copiedUntil && IsWhitespace(code[start - 1])) {
+            start--;
+            if (start === 0 || IsLineTerminator(code[start - 1])) {
+                lineStart = start;
+            }
+        }
+        if (lineStart === -1) {
+            continue;
+        }
+
+        const clauseStart = SkipWhitespace(code, importIndex + 6);
+        if (clauseStart === importIndex + 6 || !IsImportClauseChar(code[clauseStart])) {
+            continue;
+        }
+        let clauseLimit = clauseStart;
+        while (IsImportClauseChar(code[clauseLimit])) {
+            clauseLimit++;
+        }
+        const fromSearchEnd = SkipWhitespace(code, clauseLimit);
+
+        for (let fromIndex = clauseStart + 1; fromIndex <= fromSearchEnd; fromIndex++) {
+            if (!code.startsWith("from", fromIndex)) {
+                continue;
+            }
+            let clauseEnd = fromIndex;
+            while (clauseEnd > clauseStart + 1 && IsWhitespace(code[clauseEnd - 1])) {
+                clauseEnd--;
+            }
+            const quoteIndex = SkipWhitespace(code, fromIndex + 4);
+            const quote = code[quoteIndex];
+            if (clauseEnd < fromIndex && clauseEnd <= clauseLimit && quoteIndex > fromIndex + 4 && (quote === '"' || quote === "'")) {
+                let specEnd = quoteIndex + 1;
+                while (specEnd < code.length && code[specEnd] !== '"' && code[specEnd] !== "'") {
+                    specEnd++;
+                }
+                if (specEnd < code.length && specEnd > quoteIndex + 1) {
+                    const end = FindImportDeclarationEnd(code, specEnd + 1);
+                    if (end !== -1) {
+                        result += code.substring(copiedUntil, lineStart) + convert(code.substring(clauseStart, clauseEnd), code.substring(quoteIndex + 1, specEnd));
+                        copiedUntil = end;
+                        searchFrom = end;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    return copiedUntil === 0 ? code : result + code.substring(copiedUntil);
 }
 
 // -----------------------------------------------------------------------
@@ -741,9 +731,7 @@ function TransformModuleSyntaxToCjs(code: string): string {
         return `const ${tmp} = require(${specLit});\nconst ${trimmed} = (${tmp} && Object.prototype.hasOwnProperty.call(${tmp}, "default")) ? ${tmp}.default : ${tmp};`;
     };
 
-    result = result.replace(/^\s*import\s+([^"'\n;]+?)\s+from\s+["']([^"']+)["']\s*;?\s*$/gm, (_m, clause: string, spec: string) => {
-        return convertImportClause(clause, spec);
-    });
+    result = ReplaceStaticImports(result, convertImportClause);
 
     result = result.replace(/^\s*import\s+["']([^"']+)["']\s*;?\s*$/gm, (_m, spec: string) => `require(${JSON.stringify(spec)});`);
 
@@ -1058,7 +1046,10 @@ async function InitializeRuntimeAsync(features: IRuntimeFeatures, options?: IIni
     const g = globalThis as any;
     const inject = options?.loadScripts === true;
     const urls = options?.scriptUrls ?? {};
-    const base = (options?.baseUrl ?? DefaultRuntimeBaseUrl).replace(/\/+$/, "");
+    let base = options?.baseUrl ?? DefaultRuntimeBaseUrl;
+    while (base.endsWith("/")) {
+        base = base.slice(0, -1);
+    }
 
     const resolveUrl = (feature: keyof IRuntimeFeatures): string => urls[feature] ?? `${base}/${RuntimeScriptPaths[feature]}`;
 
@@ -1122,7 +1113,8 @@ function BuildFunctions(
     entryName: string,
     moduleFormat: ModuleFormat,
     engineType: string | undefined,
-    externalImports?: Record<string, string>
+    externalImports?: Record<string, string>,
+    assetBaseUrl?: string
 ): IBuildResult {
     // We defer the actual module loading to when createScene/createEngine
     // are first called, so the result object can be inspected synchronously.
@@ -1164,43 +1156,99 @@ function BuildFunctions(
         if (!createSceneFn) {
             throw new Error("No createScene export found in snippet " + "(tried: default.CreateScene, Playground.CreateScene, createScene, delayCreateScene, default).");
         }
-        // Bind `this` to a proxy for legacy snippet compatibility.
-        let sceneResult: any;
-        const bound = createSceneFn.bind(
-            new Proxy(
-                {},
-                {
-                    get(_target: any, prop: PropertyKey) {
-                        if (prop === "scene") {
-                            return sceneResult;
-                        }
-                        if (prop === "engine") {
-                            return engine;
-                        }
-                        if (prop === "canvas") {
-                            return canvas;
-                        }
-                        return (globalThis as any)[prop];
-                    },
-                    set(_target: any, prop: PropertyKey, value: any) {
-                        if (prop === "scene") {
-                            sceneResult = value;
-                            return true;
-                        }
-                        (globalThis as any)[prop] = value;
-                        return true;
-                    },
-                }
-            )
-        );
-        const returnValue = await bound(engine, canvas);
-        // Prefer the explicit return value; fall back to the value set via
-        // `this.scene = ...` in the proxy (common in legacy snippets that
-        // don't return the scene).
-        if (returnValue !== undefined && returnValue !== null) {
-            sceneResult = returnValue;
+
+        // In script mode, snippet code is executed via `new Function()`, so
+        // free-variable references like `engine` and `canvas` resolve against
+        // `globalThis`.  The real Playground sets these before calling
+        // createScene — replicate the same behavior here.
+        const g = globalThis as any;
+        const prevEngine = g.engine;
+        const prevCanvas = g.canvas;
+        // eslint-disable-next-line @typescript-eslint/naming-convention
+        const BABYLON = g.BABYLON;
+        const prevBaseUrl = BABYLON?.Tools?.BaseUrl;
+        const prevPreprocessUrl = BABYLON?.Tools?.PreprocessUrl;
+
+        if (moduleFormat === "script") {
+            g.engine = engine;
+            g.canvas = canvas;
         }
-        return sceneResult;
+
+        // When snippet code runs outside its original origin (e.g. the
+        // Flow Graph Editor running playground snippets from localhost),
+        // relative asset paths resolve against the wrong host.  If the
+        // caller provided an assetBaseUrl, set up PreprocessUrl so that
+        // relative paths resolve against that origin while absolute URLs
+        // pass through unchanged.  Applied before AND after snippet
+        // execution because the snippet may reset these globals.
+        const applyAssetUrlHooks = assetBaseUrl
+            ? () => {
+                  if (BABYLON?.Tools) {
+                      BABYLON.Tools.BaseUrl = "";
+                      BABYLON.Tools.PreprocessUrl = (url: string) => {
+                          if (/^https?:\/\//i.test(url) || url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("file:")) {
+                              return url;
+                          }
+                          return assetBaseUrl + url;
+                      };
+                  }
+              }
+            : undefined;
+        applyAssetUrlHooks?.();
+
+        try {
+            // Bind `this` to a proxy for legacy snippet compatibility.
+            let sceneResult: any;
+            const bound = createSceneFn.bind(
+                new Proxy(
+                    {},
+                    {
+                        get(_target: any, prop: PropertyKey) {
+                            if (prop === "scene") {
+                                return sceneResult;
+                            }
+                            if (prop === "engine") {
+                                return engine;
+                            }
+                            if (prop === "canvas") {
+                                return canvas;
+                            }
+                            return (globalThis as any)[prop];
+                        },
+                        set(_target: any, prop: PropertyKey, value: any) {
+                            if (prop === "scene") {
+                                sceneResult = value;
+                                return true;
+                            }
+                            (globalThis as any)[prop] = value;
+                            return true;
+                        },
+                    }
+                )
+            );
+            const returnValue = await bound(engine, canvas);
+            // Prefer the explicit return value; fall back to the value set via
+            // `this.scene = ...` in the proxy (common in legacy snippets that
+            // don't return the scene).
+            if (returnValue !== undefined && returnValue !== null) {
+                sceneResult = returnValue;
+            }
+
+            // Re-apply in case the snippet code overwrote BaseUrl/PreprocessUrl.
+            applyAssetUrlHooks?.();
+
+            return sceneResult;
+        } finally {
+            // Restore globals that were mutated for snippet execution
+            if (moduleFormat === "script") {
+                g.engine = prevEngine;
+                g.canvas = prevCanvas;
+            }
+            if (BABYLON?.Tools) {
+                BABYLON.Tools.BaseUrl = prevBaseUrl;
+                BABYLON.Tools.PreprocessUrl = prevPreprocessUrl;
+            }
+        }
     };
 
     // We eagerly load in script mode since it's synchronous, so we can
@@ -1229,6 +1277,14 @@ function BuildFunctions(
 // Public API
 // -----------------------------------------------------------------------
 
+/** A V3 document cannot be run using the legacy snippet execution API. */
+export class PlaygroundDocumentRequiresPreviewError extends Error {
+    public constructor() {
+        super("This snippet requires Playground Preview.");
+        this.name = "PlaygroundDocumentRequiresPreviewError";
+    }
+}
+
 /**
  * Options for the {@link LoadSnippet} and {@link ParseSnippetResponse} functions.
  */
@@ -1249,6 +1305,21 @@ export interface ILoadSnippetOptions {
      *   Suitable for environments where BABYLON is a global (e.g. UMD script-tag setups).
      */
     moduleFormat?: ModuleFormat;
+    /**
+     * Base URL to prepend to relative asset paths (textures, models, etc.)
+     * loaded by the snippet at runtime.
+     *
+     * When set, `BABYLON.Tools.BaseUrl` is cleared and `PreprocessUrl` is
+     * configured so that relative URLs resolve against this origin while
+     * absolute URLs pass through unchanged.
+     *
+     * Typical value: `"https://playground.babylonjs.com/"` — use this when
+     * running playground snippets outside the Playground itself (e.g. in
+     * the Flow Graph Editor or other embedded tools).
+     *
+     * When omitted, no URL rewriting is applied.
+     */
+    assetBaseUrl?: string;
 }
 
 /**
@@ -1262,6 +1333,7 @@ export interface ILoadSnippetOptions {
  * @param snippetId - Snippet identifier, e.g. `"ABC123"` or `"ABC123#2"`.
  * @param options - Optional configuration.
  * @returns A fully parsed {@link SnippetResult}.
+ * @throws {@link PlaygroundDocumentRequiresPreviewError} for V3 documents.
  *
  * @example
  * ```ts
@@ -1295,6 +1367,7 @@ export async function LoadSnippet(snippetId: string, options?: ILoadSnippetOptio
  * @param snippetId - The original snippet id (stored in the result for reference).
  * @param options - Optional configuration (e.g. custom transpile function).
  * @returns A fully parsed {@link SnippetResult}.
+ * @throws {@link PlaygroundDocumentRequiresPreviewError} for V3 documents.
  */
 export async function ParseSnippetResponse(response: ISnippetServerResponse, snippetId: string, options?: ILoadSnippetOptions): Promise<SnippetResult> {
     const metadata = {
@@ -1310,6 +1383,10 @@ export async function ParseSnippetResponse(response: ISnippetServerResponse, sni
         parsedPayload = JSON.parse(rawPayloadStr) as Record<string, unknown>;
     } catch {
         return { snippetId, type: "unknown", metadata, rawPayload: rawPayloadStr } satisfies IUnknownSnippetResult;
+    }
+
+    if (HasPlaygroundDocumentVersion(parsedPayload)) {
+        throw new PlaygroundDocumentRequiresPreviewError();
     }
 
     const contentType = DetectContentType(parsedPayload);
@@ -1331,7 +1408,7 @@ export async function ParseSnippetResponse(response: ISnippetServerResponse, sni
             }
 
             // Build the executable functions.
-            const fns = BuildFunctions(jsFiles, entryName, moduleFormat, parsed.engineType, parsed.manifest?.imports);
+            const fns = BuildFunctions(jsFiles, entryName, moduleFormat, parsed.engineType, parsed.manifest?.imports, options?.assetBaseUrl);
 
             // Ensure metadata fields are computed before returning the result object.
             await fns.initializeMetadataAsync();
@@ -1358,4 +1435,32 @@ export async function ParseSnippetResponse(response: ISnippetServerResponse, sni
         default:
             return ParseDataPayload(parsedPayload, contentType, snippetId, metadata);
     }
+}
+
+/**
+ * Reads authored V1/V2 source without rewriting, transpiling, or running it.
+ * Callers supporting V3 or Babylon Lite should check those formats first.
+ *
+ * @param response - The raw snippet server envelope.
+ * @param snippetId - The snippet identifier stored in the result.
+ * @returns The authored files and metadata, or `null` for a non-Playground payload.
+ */
+export function ParsePlaygroundSourceResponse(response: ISnippetServerResponse, snippetId: string): PlaygroundParseResult | null {
+    const payload: unknown = JSON.parse(response.jsonPayload ?? response.payload ?? "{}");
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return null;
+    }
+
+    const record = payload as Record<string, unknown>;
+    if (DetectContentType(record) !== "playground") {
+        return null;
+    }
+    const parsed = ParsePlaygroundPayload(record, snippetId, { name: response.name ?? "", description: response.description ?? "", tags: response.tags ?? "" });
+    if (parsed.isMultiFile) {
+        return parsed;
+    }
+
+    // V1 execution output adds exports and may strip boilerplate. The editor needs the authored text.
+    const code = typeof record.unicode === "string" && record.unicode ? DecodeBase64ToString(record.unicode) : String(record.code ?? "");
+    return { ...parsed, code, files: { [parsed.language === "TS" ? "index.ts" : "index.js"]: code } };
 }

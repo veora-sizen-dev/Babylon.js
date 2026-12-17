@@ -1,19 +1,19 @@
-import type { EventState, Observable, Observer } from "../Misc/observable";
+import { type EventState, type Observable, type Observer } from "../Misc/observable";
 import { PointerInfoPre, PointerInfo, PointerEventTypes } from "../Events/pointerEvents";
-import type { Nullable } from "../types";
+import { type Nullable } from "../types";
 import { AbstractActionManager } from "../Actions/abstractActionManager";
 import { PickingInfo } from "../Collisions/pickingInfo";
-import { Vector2, Matrix } from "../Maths/math.vector";
-import type { AbstractMesh } from "../Meshes/abstractMesh";
+import { Vector2, Matrix } from "../Maths/math.vector.pure";
+import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { Constants } from "../Engines/constants";
 import { ActionEvent } from "../Actions/actionEvent";
 import { KeyboardEventTypes, KeyboardInfoPre, KeyboardInfo } from "../Events/keyboardEvents";
 import { DeviceType, PointerInput } from "../DeviceInput/InputDevices/deviceEnums";
-import type { IKeyboardEvent, IMouseEvent, IPointerEvent } from "../Events/deviceInputEvents";
+import { type IKeyboardEvent, type IMouseEvent, type IPointerEvent } from "../Events/deviceInputEvents";
 import { DeviceSourceManager } from "../DeviceInput/InputDevices/deviceSourceManager";
 import { EngineStore } from "../Engines/engineStore";
 
-import type { Scene } from "../scene";
+import { type Scene } from "../scene";
 import { _ImportHelper } from "core/import.helper";
 
 /** @internal */
@@ -88,6 +88,7 @@ export class InputManager {
         obs1: Observable<PointerInfoPre>,
         obs2: Observable<PointerInfo>,
         evt: IPointerEvent,
+        deferPick: boolean,
         cb: (clickInfo: _ClickInfo, pickResult: Nullable<PickingInfo>) => void
     ) => void;
     private _initActionManager: (act: Nullable<AbstractActionManager>, clickInfo: _ClickInfo) => Nullable<AbstractActionManager>;
@@ -124,6 +125,7 @@ export class InputManager {
     private _pointerCaptures: { [pointerId: number]: boolean } = {};
     private _meshUnderPointerId: { [pointerId: number]: Nullable<AbstractMesh> } = {};
     private _movePointerInfo: Nullable<PointerInfo> = null;
+    private _latestPointerMoveEvents = new Map<number, { event: IPointerEvent; pointerX: number; pointerY: number; unTranslatedPointerX: number; unTranslatedPointerY: number }>();
     private _cameraObserverCount = 0;
     private _delayedClicks: Array<Nullable<_IClickEvent>> = [null, null, null, null, null];
 
@@ -326,6 +328,48 @@ export class InputManager {
         return pickResult;
     }
 
+    /** @internal */
+    public _updateMeshUnderPointer(): void {
+        const scene = this._scene;
+        if (
+            !scene.constantlyUpdateMeshUnderPointer ||
+            this._latestPointerMoveEvents.size === 0 ||
+            scene.skipPointerMovePicking ||
+            (!scene.cameraToUseForPointers && !scene.activeCamera)
+        ) {
+            return;
+        }
+        this._ensurePointerMovePredicate();
+        const pointerX = this._pointerX;
+        const pointerY = this._pointerY;
+        const unTranslatedPointerX = this._unTranslatedPointerX;
+        const unTranslatedPointerY = this._unTranslatedPointerY;
+        for (const pointer of this._latestPointerMoveEvents.values()) {
+            this._pointerX = pointer.pointerX;
+            this._pointerY = pointer.pointerY;
+            this._unTranslatedPointerX = pointer.unTranslatedPointerX;
+            this._unTranslatedPointerY = pointer.unTranslatedPointerY;
+            this._pickMove(pointer.event);
+        }
+        this._pointerX = pointerX;
+        this._pointerY = pointerY;
+        this._unTranslatedPointerX = unTranslatedPointerX;
+        this._unTranslatedPointerY = unTranslatedPointerY;
+    }
+
+    private _ensurePointerMovePredicate(): void {
+        const scene = this._scene;
+        if (!scene.pointerMovePredicate) {
+            scene.pointerMovePredicate = (mesh: AbstractMesh): boolean =>
+                (mesh._isPointerMovePickable ?? mesh.isPickable) &&
+                mesh.isVisible &&
+                mesh.isReady() &&
+                mesh.isEnabled() &&
+                (mesh.enablePointerMoveEvents || scene.constantlyUpdateMeshUnderPointer || mesh._getActionManagerForTrigger() !== null) &&
+                (!scene.cameraToUseForPointers || (scene.cameraToUseForPointers.layerMask & mesh.layerMask) !== 0);
+        }
+    }
+
     private _setCursorAndPointerOverMesh(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, scene: Scene) {
         const engine = scene.getEngine();
         const canvas = engine.getInputElement();
@@ -470,6 +514,17 @@ export class InputManager {
         return this._isSwiping;
     }
 
+    private static _IsPointerUpPickable(mesh: AbstractMesh, pointerCamera: Scene["cameraToUseForPointers"]): boolean {
+        return mesh.isPickable && mesh.isVisible && mesh.isReady() && mesh.isEnabled() && (!pointerCamera || (pointerCamera.layerMask & mesh.layerMask) !== 0);
+    }
+
+    private readonly _defaultPointerUpPredicate = (mesh: AbstractMesh): boolean => InputManager._IsPointerUpPickable(mesh, this._scene.cameraToUseForPointers);
+
+    private _canDeferPointerUpPick(): boolean {
+        const scene = this._scene;
+        return scene.lazyPointerUpPicking && scene._registeredActions === 0 && !scene.onPointerUp && !scene.onPointerPick && scene._pointerUpStage.length === 0;
+    }
+
     /**
      * Use this method to simulate a pointer up on a mesh
      * The pickResult parameter can be obtained from a scene.pick or scene.pickWithRay
@@ -495,7 +550,7 @@ export class InputManager {
         this._processPointerUp(pickResult, evt, clickInfo);
     }
 
-    private _processPointerUp(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, clickInfo: _ClickInfo): void {
+    private _processPointerUp(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, clickInfo: _ClickInfo, pickInfoFactory?: () => Nullable<PickingInfo>): void {
         const scene = this._scene;
         if (pickResult?.pickedMesh) {
             this._pickedUpMesh = pickResult.pickedMesh;
@@ -539,7 +594,7 @@ export class InputManager {
         }
 
         if (!clickInfo.ignore) {
-            const pi = new PointerInfo(PointerEventTypes.POINTERUP, evt, pickResult);
+            const pi = new PointerInfo(PointerEventTypes.POINTERUP, evt, pickResult, pickInfoFactory);
             // Set ray on picking info.  Note that this info will also be reused for the tap notification.
             this._setRayOnPointerInfo(pickResult, evt);
             scene.onPointerObservable.notifyObservers(pi, PointerEventTypes.POINTERUP);
@@ -648,6 +703,7 @@ export class InputManager {
             obs1: Observable<PointerInfoPre>,
             obs2: Observable<PointerInfo>,
             evt: IPointerEvent,
+            deferPick: boolean,
             cb: (clickInfo: _ClickInfo, pickResult: Nullable<PickingInfo>) => void
         ): void => {
             const clickInfo = new _ClickInfo();
@@ -661,7 +717,7 @@ export class InputManager {
                 obs2.hasSpecificMask(PointerEventTypes.POINTERTAP) ||
                 obs1.hasSpecificMask(PointerEventTypes.POINTERDOUBLETAP) ||
                 obs2.hasSpecificMask(PointerEventTypes.POINTERDOUBLETAP);
-            if (!checkPicking && AbstractActionManager) {
+            if (!checkPicking && !deferPick && AbstractActionManager) {
                 act = this._initActionManager(act, clickInfo);
                 if (act) {
                     checkPicking = act.hasPickTriggers;
@@ -779,6 +835,13 @@ export class InputManager {
 
         this._onPointerMove = (evt: IMouseEvent) => {
             this._updatePointerPosition(evt as IPointerEvent);
+            this._latestPointerMoveEvents.set((evt as IPointerEvent).pointerId, {
+                event: evt as IPointerEvent,
+                pointerX: this._pointerX,
+                pointerY: this._pointerY,
+                unTranslatedPointerX: this._unTranslatedPointerX,
+                unTranslatedPointerY: this._unTranslatedPointerY,
+            });
 
             // Check if pointer leaves DragMovementThreshold range to determine if swipe is occurring
             if (!this._isSwiping && this._swipeButtonPressed !== -1) {
@@ -813,15 +876,7 @@ export class InputManager {
                 return;
             }
 
-            if (!scene.pointerMovePredicate) {
-                scene.pointerMovePredicate = (mesh: AbstractMesh): boolean =>
-                    mesh.isPickable &&
-                    mesh.isVisible &&
-                    mesh.isReady() &&
-                    mesh.isEnabled() &&
-                    (mesh.enablePointerMoveEvents || scene.constantlyUpdateMeshUnderPointer || mesh._getActionManagerForTrigger() !== null) &&
-                    (!scene.cameraToUseForPointers || (scene.cameraToUseForPointers.layerMask & mesh.layerMask) !== 0);
-            }
+            this._ensurePointerMovePredicate();
 
             const pickResult = scene._registeredActions > 0 || scene.constantlyUpdateMeshUnderPointer ? this._pickMove(evt as IPointerEvent) : null;
             this._processPointerMove(pickResult, evt as IPointerEvent);
@@ -934,6 +989,9 @@ export class InputManager {
 
             this._activePointerIds[pointerIdIndex] = -1;
             this._activePointerIdsCount--;
+            if (evt.pointerType === "touch") {
+                this._latestPointerMoveEvents.delete(evt.pointerId);
+            }
             this._pickedUpMesh = null;
             this._meshPickProceed = false;
 
@@ -944,7 +1002,10 @@ export class InputManager {
                 elementToAttachTo.focus();
             }
 
-            this._initClickEvent(scene.onPrePointerObservable, scene.onPointerObservable, evt, (clickInfo: _ClickInfo, pickResult: Nullable<PickingInfo>) => {
+            const deferPick = this._isPointerSwiping() && this._swipeButtonPressed === evt.button && !this._isMultiTouchGesture && this._canDeferPointerUpPick();
+            const releaseX = this._unTranslatedPointerX;
+            const releaseY = this._unTranslatedPointerY;
+            this._initClickEvent(scene.onPrePointerObservable, scene.onPointerObservable, evt, deferPick, (clickInfo: _ClickInfo, pickResult: Nullable<PickingInfo>) => {
                 // PreObservable support
                 if (scene.onPrePointerObservable.hasObservers()) {
                     this._skipPointerTap = false;
@@ -996,26 +1057,36 @@ export class InputManager {
                 }
 
                 if (!scene.pointerUpPredicate) {
-                    scene.pointerUpPredicate = (mesh: AbstractMesh): boolean => {
-                        return (
-                            mesh.isPickable &&
-                            mesh.isVisible &&
-                            mesh.isReady() &&
-                            mesh.isEnabled() &&
-                            (!scene.cameraToUseForPointers || (scene.cameraToUseForPointers.layerMask & mesh.layerMask) !== 0)
-                        );
-                    };
+                    scene.pointerUpPredicate = this._defaultPointerUpPredicate;
                 }
 
-                // Meshes
-                if (!this._meshPickProceed && ((AbstractActionManager && AbstractActionManager.HasTriggers) || this._checkForPicking() || scene.onPointerUp)) {
-                    this._initActionManager(null, clickInfo);
+                let pickInfoFactory: (() => Nullable<PickingInfo>) | undefined;
+                if (!this._meshPickProceed) {
+                    // A pre-pointer observer may have registered an eager consumer during this release.
+                    if (deferPick && this._canDeferPointerUpPick()) {
+                        if (!scene.skipPointerUpPicking && this._checkForPicking()) {
+                            const predicate = scene.pointerUpPredicate;
+                            const fastCheck = scene.pointerUpFastCheck;
+                            const pointerCamera = scene.cameraToUseForPointers;
+                            const camera = pointerCamera || scene.activeCamera;
+                            const trianglePredicate = scene.pointerUpTrianglePredicate;
+                            pickInfoFactory = () => {
+                                const releasePredicate =
+                                    predicate === this._defaultPointerUpPredicate ? (mesh: AbstractMesh) => InputManager._IsPointerUpPickable(mesh, pointerCamera) : predicate;
+                                const result = scene.pick(releaseX, releaseY, releasePredicate, fastCheck, camera, trianglePredicate);
+                                this._setRayOnPointerInfo(result, evt);
+                                return result;
+                            };
+                        }
+                    } else if ((AbstractActionManager && AbstractActionManager.HasTriggers) || this._checkForPicking() || scene.onPointerUp) {
+                        this._initActionManager(null, clickInfo);
+                    }
                 }
                 if (!pickResult) {
                     pickResult = this._currentPickResult;
                 }
 
-                this._processPointerUp(pickResult, evt, clickInfo);
+                this._processPointerUp(pickResult, evt, clickInfo, pickInfoFactory);
 
                 this._previousPickResult = this._currentPickResult;
 
@@ -1144,6 +1215,7 @@ export class InputManager {
 
             this._alreadyAttached = false;
             this._alreadyAttachedTo = null;
+            this._latestPointerMoveEvents.clear();
         }
     }
 

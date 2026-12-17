@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-restricted-imports */
+import "./Misc/symbolMetadataPolyfill";
 export * from "./Actions/index";
 export * from "./Animations/index";
 export * from "./assetContainer";
@@ -28,7 +29,7 @@ export * from "./LensFlares/index";
 export * from "./Lights/index";
 export * from "./Loading/index";
 export * from "./Materials/index";
-export * from "./Maths/index";
+export * from "./Maths/pure";
 export * from "./Meshes/index";
 export * from "./Misc/index";
 export * from "./Morph/index";
@@ -43,6 +44,7 @@ export * from "./Probes/index";
 export * from "./Rendering/index";
 export * from "./scene";
 export * from "./sceneComponent";
+export * from "./SmartAssets/index";
 export * from "./Sprites/index";
 export * from "./States/index";
 export * from "./types";

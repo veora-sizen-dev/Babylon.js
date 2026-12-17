@@ -1,14 +1,14 @@
 /* eslint-disable babylonjs/available */
 /* eslint-disable jsdoc/require-jsdoc */
-import type { IPipelineContext } from "../IPipelineContext";
-import type { Nullable } from "../../types";
-import type { WebGPUEngine } from "../webgpuEngine";
-import type { Effect } from "../../Materials/effect";
-import type { WebGPUShaderProcessingContext } from "./webgpuShaderProcessingContext";
+import { type IPipelineContext } from "../IPipelineContext";
+import { type Nullable } from "../../types";
+import { type WebGPUEngine } from "../webgpuEngine";
+import { type Effect } from "../../Materials/effect";
+import { type WebGPUShaderProcessingContext } from "./webgpuShaderProcessingContext";
 import { UniformBuffer } from "../../Materials/uniformBuffer";
-import type { IMatrixLike, IVector2Like, IVector3Like, IVector4Like, IColor3Like, IColor4Like, IQuaternionLike } from "../../Maths/math.like";
+import { type IMatrixLike, type IVector2Like, type IVector3Like, type IVector4Like, type IColor3Like, type IColor4Like, type IQuaternionLike } from "../../Maths/math.like";
 import { WebGPUShaderProcessor } from "./webgpuShaderProcessor";
-import type { AbstractEngine } from "../abstractEngine";
+import { type AbstractEngine } from "../abstractEngine";
 
 /** @internal */
 export interface IWebGPURenderPipelineStageDescriptor {
@@ -36,6 +36,11 @@ export class WebGPUPipelineContext implements IPipelineContext {
 
     public stages: Nullable<IWebGPURenderPipelineStageDescriptor>;
 
+    /**
+     * True when a module of the stages failed to compile, which is only known once they compiled (see WebGPUEngine._preparePipelineContextAsync)
+     */
+    public compilationFailed = false;
+
     // The field is indexed by textureState. See @WebGPUMaterialContext.textureState for more information.
     public bindGroupLayouts: { [textureState: number]: GPUBindGroupLayout[] } = {};
 
@@ -53,7 +58,7 @@ export class WebGPUPipelineContext implements IPipelineContext {
     }
 
     public get isReady(): boolean {
-        if (this.stages) {
+        if (this.stages && !this.compilationFailed) {
             return true;
         }
 
@@ -156,9 +161,19 @@ export class WebGPUPipelineContext implements IPipelineContext {
      * Release all associated resources.
      **/
     public dispose() {
+        this._isDisposed = true;
         if (this.uniformBuffer) {
             this.uniformBuffer.dispose();
         }
+    }
+
+    private _isDisposed = false;
+
+    /**
+     * Gets whether the pipeline context has been disposed
+     */
+    public get isDisposed(): boolean {
+        return this._isDisposed;
     }
 
     /**

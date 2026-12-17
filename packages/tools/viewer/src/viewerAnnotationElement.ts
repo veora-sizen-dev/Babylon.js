@@ -1,10 +1,9 @@
-import type { IDisposable, Nullable } from "core/index";
-import type { PropertyValues } from "lit";
+import { type IDisposable, type Nullable } from "core/index";
+import { type PropertyValues, LitElement, css, html } from "lit";
 
-import { LitElement, css, html } from "lit";
 import { customElement, property } from "lit/decorators.js";
-import { ViewerElement } from "./viewerElement";
-import { ViewerHotSpotResult } from "./viewer";
+import { ViewerElementBase } from "./viewerElementBase";
+import { ViewerHotSpotResult } from "./viewerBase";
 
 /**
  * Displays child elements at the screen space location of a hotspot in a babylon-viewer.
@@ -60,7 +59,7 @@ export class HTML3DAnnotationElement extends LitElement {
     private readonly _internals = this.attachInternals();
     private readonly _mutationObserver = new MutationObserver((mutations) => {
         if (mutations.some((mutation) => mutation.type === "childList")) {
-            this._sanitizeInnerHTML();
+            this._removeWhitespaceOnlyContent();
         }
     });
     private _viewerAttachment: Nullable<IDisposable> = null;
@@ -71,7 +70,7 @@ export class HTML3DAnnotationElement extends LitElement {
      * The name of the hotspot to track.
      */
     @property({ attribute: "hotspot" })
-    public hotSpot: string = "";
+    public accessor hotSpot: string = "";
 
     /** @internal */
     public override connectedCallback(): void {
@@ -95,14 +94,14 @@ export class HTML3DAnnotationElement extends LitElement {
                 }
             }
 
-            if (!(this.parentElement instanceof ViewerElement)) {
+            if (!(this.parentElement instanceof ViewerElementBase)) {
                 // eslint-disable-next-line no-console
                 console.warn("The babylon-viewer-annotation element must be a child of a babylon-viewer element.");
                 return;
             }
 
             this._mutationObserver.observe(this, { childList: true, characterData: true });
-            this._sanitizeInnerHTML();
+            this._removeWhitespaceOnlyContent();
 
             const viewerElement = this.parentElement;
             const hotSpotResult = new ViewerHotSpotResult();
@@ -164,9 +163,12 @@ export class HTML3DAnnotationElement extends LitElement {
         }
     }
 
-    private _sanitizeInnerHTML() {
-        if (this.innerHTML.trim().length === 0) {
-            this.innerHTML = "";
+    private _removeWhitespaceOnlyContent() {
+        if (
+            this.hasChildNodes() &&
+            Array.from(this.childNodes).every((node) => node.nodeType === Node.TEXT_NODE && !node.nodeValue?.trim() && !node.nodeValue?.includes("\u00a0"))
+        ) {
+            this.replaceChildren();
         }
     }
 }

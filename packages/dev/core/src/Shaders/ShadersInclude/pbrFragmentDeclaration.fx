@@ -33,9 +33,16 @@ uniform vec2 vBaseDiffuseRoughnessInfos;
 uniform vec4 vAmbientInfos;
 #endif
 
+#if defined(BUMP) || defined(BENTNORMAL)
+uniform vec2 vTangentSpaceParams;
+#endif
+
+#ifdef BENTNORMAL
+uniform vec2 vBentNormalInfos;
+#endif
+
 #ifdef BUMP
 uniform vec3 vBumpInfos;
-uniform vec2 vTangentSpaceParams;
 #endif
 
 #ifdef OPACITY
@@ -249,6 +256,10 @@ uniform mat4 view;
         uniform vec3 vSphericalYZ;
         uniform vec3 vSphericalZX;
     #endif
+#endif
+
+#if TEXTURE_REPETITION_MODE > 0
+uniform vec4 vTextureRepetitionHexTilingParams;
 #endif
 
 #define ADDITIONAL_FRAGMENT_DECLARATION

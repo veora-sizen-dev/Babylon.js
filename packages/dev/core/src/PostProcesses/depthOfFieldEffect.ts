@@ -1,17 +1,16 @@
-import type { Nullable } from "../types";
-import type { Camera } from "../Cameras/camera";
-import { Texture } from "../Materials/Textures/texture";
-import type { RenderTargetTexture } from "../Materials/Textures/renderTargetTexture";
-import type { PostProcess } from "./postProcess";
+import { type Nullable } from "../types";
+import { type Camera } from "../Cameras/camera";
+import { Texture } from "../Materials/Textures/texture.pure";
+import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture";
+import { type PostProcess } from "./postProcess";
 import { PostProcessRenderEffect } from "../PostProcesses/RenderPipeline/postProcessRenderEffect";
-import { CircleOfConfusionPostProcess } from "./circleOfConfusionPostProcess";
-import { DepthOfFieldBlurPostProcess } from "./depthOfFieldBlurPostProcess";
+import { CircleOfConfusionPostProcess } from "./circleOfConfusionPostProcess.pure";
+import { DepthOfFieldBlurPostProcess } from "./depthOfFieldBlurPostProcess.pure";
 import { DepthOfFieldMergePostProcess } from "./depthOfFieldMergePostProcess";
-import type { Scene } from "../scene";
+import { type Scene } from "../scene";
 import { Constants } from "../Engines/constants";
-import type { AbstractEngine } from "core/Engines/abstractEngine";
-import type { ThinDepthOfFieldEffectBlurLevel } from "./thinDepthOfFieldEffect";
-import { ThinDepthOfFieldEffect } from "./thinDepthOfFieldEffect";
+import { type AbstractEngine } from "core/Engines/abstractEngine";
+import { type ThinDepthOfFieldEffectBlurLevel, ThinDepthOfFieldEffect } from "./thinDepthOfFieldEffect";
 
 /**
  * Specifies the level of max blur that should be applied when using the depth of field effect
@@ -114,7 +113,13 @@ export class DepthOfFieldEffect extends PostProcessRenderEffect {
             true
         );
 
-        this._thinDepthOfFieldEffect = new ThinDepthOfFieldEffect("Depth of Field", engine, blurLevel as unknown as ThinDepthOfFieldEffectBlurLevel, false, blockCompilation);
+        this._thinDepthOfFieldEffect = new ThinDepthOfFieldEffect(
+            "Depth of Field",
+            engine,
+            blurLevel as unknown as ThinDepthOfFieldEffectBlurLevel,
+            depthNotNormalized,
+            blockCompilation
+        );
 
         // Use R-only formats if supported to store the circle of confusion values.
         // This should be more space and bandwidth efficient than using RGBA.
@@ -239,6 +244,15 @@ export class DepthOfFieldEffect extends PostProcessRenderEffect {
         for (let effectIndex = 0; effectIndex < this._effects.length; effectIndex++) {
             this._effects[effectIndex].dispose(camera);
         }
+
+        // The post processes use the thin effect's wrappers without owning them, so release them here
+        const thinDepthOfFieldEffect = this._thinDepthOfFieldEffect;
+        thinDepthOfFieldEffect._circleOfConfusion.dispose();
+        for (let i = 0; i < thinDepthOfFieldEffect._depthOfFieldBlurX.length; i++) {
+            thinDepthOfFieldEffect._depthOfFieldBlurX[i][0].dispose();
+            thinDepthOfFieldEffect._depthOfFieldBlurY[i][0].dispose();
+        }
+        thinDepthOfFieldEffect._dofMerge.dispose();
     }
 
     /**

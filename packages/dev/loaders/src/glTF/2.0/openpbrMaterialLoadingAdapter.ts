@@ -1,18 +1,41 @@
-import type { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
-import type { Material } from "core/Materials/material";
-import type { BaseTexture } from "core/Materials/Textures/baseTexture";
-import type { Nullable } from "core/types";
-import { Color3 } from "core/Maths/math.color";
-import type { IMaterialLoadingAdapter } from "./materialLoadingAdapter";
-import { Vector3 } from "core/Maths/math.vector";
+import { type OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
+import { type Material } from "core/Materials/material";
+import { type BaseTexture } from "core/Materials/Textures/baseTexture";
+import { type Nullable } from "core/types";
+import { Color3, Color4 } from "core/Maths/math.color";
+import { type IMaterialLoadingAdapter } from "./materialLoadingAdapter";
+import { type GLTFLoader } from "./glTFLoader";
+import {
+    MultiplyTexturesAsync,
+    LerpTexturesAsync,
+    CreateTextureWithFactorOperand,
+    TextureChannel,
+    TextureColorSpace,
+    InvertTextureAsync,
+    ExtractChannelAsync,
+    ChannelMask,
+    ExtractMaxChannelAsync,
+    ThinWalledScatterWeightsAsync,
+    MultiScatterToSingleScatterAlbedoAsync,
+} from "core/Materials/Textures/textureProcessor";
+
+/**
+ * Returns the color space to sample a color texture in. Textures loaded with hardware sRGB buffers
+ * already return linear values (gammaSpace is false), so they must not be decoded a second time.
+ * Only use this for color textures; data textures report gammaSpace as true but are linear.
+ * @param texture The color texture to be sampled
+ * @returns The texture color space to use for the operand
+ */
+function GetColorTextureSpace(texture: Nullable<BaseTexture>): TextureColorSpace {
+    return texture?.gammaSpace ? TextureColorSpace.SRGB : TextureColorSpace.Linear;
+}
 
 /**
  * Material Loading Adapter for OpenPBR materials that provides a unified OpenPBR-like interface.
  */
 export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     private _material: OpenPBRMaterial;
-    private _extinctionCoefficient: Vector3 = Vector3.Zero();
-
+    private _specWorkflow: boolean = false;
     /**
      * Creates a new instance of the OpenPBRMaterialLoadingAdapter.
      * @param material - The OpenPBR material to adapt.
@@ -88,7 +111,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * @param value The alpha cutoff threshold (ignored for OpenPBR)
      */
     public set alphaCutOff(value: number) {
-        // OpenPBR doesn't have a direct equivalent, but could be implemented if needed
+        this._material.alphaCutOff = value;
     }
 
     /**
@@ -96,7 +119,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * @returns Default value of 0.5 (OpenPBR doesn't support this directly)
      */
     public get alphaCutOff(): number {
-        return 0.5; // Default value
+        return this._material.alphaCutOff;
     }
 
     /**
@@ -110,10 +133,10 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
 
     /**
      * Gets whether alpha is used from the base color texture.
-     * @returns Always false for OpenPBR as it's handled automatically
+     * @returns True if alpha is used from the base color texture
      */
     public get useAlphaFromBaseColorTexture(): boolean {
-        return false;
+        return this._material._useAlphaFromBaseColorTexture;
     }
 
     /**
@@ -259,6 +282,10 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
         // OpenPBR already supports edge color natively, no configuration needed
     }
 
+    public configureSpecularGlossiness(): void {
+        this._specWorkflow = true;
+    }
+
     /**
      * Sets the specular weight of the OpenPBR material.
      * @param value The specular weight value (0-1)
@@ -278,23 +305,34 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     /**
      * Sets the specular weight texture of the OpenPBR material.
      * If the same texture is used for specular color, optimizes by using alpha channel for weight.
+     * glTF stores the specular weight in the alpha channel, so a separate texture is read from alpha too.
      * @param value The specular weight texture or null
      */
     public set specularWeightTexture(value: Nullable<BaseTexture>) {
-        if (this._material.specularColorTexture === value) {
-            this._material.specularWeightTexture = null;
-            this._material._useSpecularWeightFromSpecularColorTexture = true;
-            this._material._useSpecularWeightFromAlpha = true;
+        if (value && this._material.specularColorTexture === value) {
+            if (this._material._useSpecularWeightFromSpecularColorTexture && !this._material.specularWeightTexture) {
+                // Already read from the alpha channel of this texture.
+                return;
+            }
+            this._material._packSpecularWeightInSpecularColorTexture();
+        } else if (value) {
+            // Selects alpha together with the texture, so observers of the property already see it read from alpha.
+            this._material._setSpecularWeightTextureFromAlpha(value);
         } else {
-            this._material.specularWeightTexture = value;
+            // An explicit clear, which cancels a pending packing, even from a setter wrapper that runs before it.
+            this._material._clearSpecularWeightTexture();
         }
     }
 
     /**
      * Gets the specular weight texture of the OpenPBR material.
+     * When the weight is read from the alpha channel of the specular color texture, that is the texture returned.
      * @returns The specular weight texture or null
      */
     public get specularWeightTexture(): Nullable<BaseTexture> {
+        if (this._material._useSpecularWeightFromSpecularColorTexture && this._material.specularColorTexture) {
+            return this._material.specularColorTexture;
+        }
         return this._material.specularWeightTexture;
     }
 
@@ -321,10 +359,10 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      */
     public set specularColorTexture(value: Nullable<BaseTexture>) {
         this._material.specularColorTexture = value;
-        if (this._material.specularWeightTexture === this._material.specularColorTexture) {
-            this._material.specularWeightTexture = null;
-            this._material._useSpecularWeightFromSpecularColorTexture = true;
-            this._material._useSpecularWeightFromAlpha = true;
+        const colorTexture = this._material.specularColorTexture;
+        // Only a weight texture read from alpha, as glTF stores it, can be read from the color sample.
+        if (colorTexture && this._material.specularWeightTexture === colorTexture && this._material._useSpecularWeightFromAlpha) {
+            this._material._packSpecularWeightInSpecularColorTexture();
         }
     }
 
@@ -382,6 +420,17 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      */
     public get specularIor(): number {
         return this._material.specularIor;
+    }
+
+    /**
+     * Sets the glossiness (inverted roughness) of the OpenPBR material.
+     */
+    public set glossiness(value: number) {
+        this._material.specularRoughness = Math.max(1.0 - value, 0.0);
+    }
+
+    public get glossiness(): number {
+        return 1.0 - this._material.specularRoughness;
     }
 
     // ========================================
@@ -529,6 +578,13 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     }
 
     /**
+     * Gets the coat color of the OpenPBR material.
+     */
+    public get coatColor(): Color3 {
+        return this._material.coatColor;
+    }
+
+    /**
      * Sets the coat color texture of the OpenPBR material.
      * @param value The coat color texture or null
      */
@@ -578,12 +634,20 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
         this._material.coatIor = value;
     }
 
+    public get coatIor(): number {
+        return this._material.coatIor;
+    }
+
     /**
      * Sets the coat darkening value of the OpenPBR material.
      * @param value The coat darkening value
      */
     public set coatDarkening(value: number) {
         this._material.coatDarkening = value;
+    }
+
+    public get coatDarkening(): number {
+        return this._material.coatDarkening;
     }
 
     /**
@@ -649,7 +713,9 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * Configures transmission for OpenPBR material.
      */
     public configureTransmission(): void {
-        // OpenPBR transmission will be configured differently when available
+        // Material is thin-walled until otherwise specified by the glTF volume extension.
+        this._material.geometryThinWalled = 1.0;
+        this._material.transmissionDepth = 0.0;
     }
 
     /**
@@ -658,13 +724,6 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      */
     public set transmissionWeight(value: number) {
         this._material.transmissionWeight = value;
-        // If the transmission weight is greater than 0, let's check if the base color
-        // is set and use that for a surface tint in OpenPBR. This may later be
-        // overridden by the volume properties but, without volume, this will give us
-        // glTF compatibility in OpenPBR.
-        this._material.transmissionColor = this._material.baseColor;
-        this._material.transmissionColorTexture = this._material.baseColorTexture;
-        this._material.transmissionDepth = 0.0;
     }
 
     /**
@@ -673,6 +732,10 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      */
     public set transmissionWeightTexture(value: Nullable<BaseTexture>) {
         this._material.transmissionWeightTexture = value;
+    }
+
+    public get transmissionWeightTexture(): Nullable<BaseTexture> {
+        return this._material.transmissionWeightTexture;
     }
 
     /**
@@ -684,27 +747,81 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     }
 
     /**
-     * Sets the transmission scatter coefficient.
-     * @param value The scatter coefficient as a Vector3
+     * Sets the transmission scatter coefficient, scaled by transmissionDepth.
+     * @param value The scatter coefficient * transmissionDepth as a Vector3
      */
     public set transmissionScatter(value: Color3) {
         this._material.transmissionScatter = value;
     }
 
     /**
-     * Gets the transmission scatter coefficient.
-     * @returns The scatter coefficient as a Vector3
+     * Gets the transmission scatter coefficient, scaled by transmissionDepth.
+     * @returns The scatter coefficient * transmissionDepth as a Vector3
      */
     public get transmissionScatter(): Color3 {
         return this._material.transmissionScatter;
     }
 
+    /**
+     * Sets the transmission scatter texture.
+     * @param value The transmission scatter texture or null
+     */
     public set transmissionScatterTexture(value: Nullable<BaseTexture>) {
         this._material.transmissionScatterTexture = value;
     }
 
+    /**
+     * Gets the transmission scatter texture.
+     * @returns The transmission scatter texture or null
+     */
     public get transmissionScatterTexture(): Nullable<BaseTexture> {
         return this._material.transmissionScatterTexture;
+    }
+
+    private _volumetricScatterStrengthFactor: Nullable<number> = null;
+
+    /** @internal */
+    public set volumetricScatterStrengthFactor(value: Nullable<number>) {
+        this._volumetricScatterStrengthFactor = value;
+    }
+
+    /** @internal */
+    public get volumetricScatterStrengthFactor(): Nullable<number> {
+        return this._volumetricScatterStrengthFactor;
+    }
+
+    private _volumetricScatterStrengthTexture: Nullable<BaseTexture> = null;
+
+    public set volumetricScatterStrengthTexture(value: Nullable<BaseTexture>) {
+        this._volumetricScatterStrengthTexture = value;
+    }
+
+    public get volumetricScatterStrengthTexture(): Nullable<BaseTexture> {
+        return this._volumetricScatterStrengthTexture;
+    }
+
+    private _thinWalledScatterStrengthFactor: Nullable<number> = null;
+
+    /** @internal */
+    public set thinWalledScatterStrengthFactor(value: Nullable<number>) {
+        this._thinWalledScatterStrengthFactor = value;
+    }
+
+    /** @internal */
+    public get thinWalledScatterStrengthFactor(): Nullable<number> {
+        return this._thinWalledScatterStrengthFactor;
+    }
+
+    private _thinWalledScatterStrengthTexture: Nullable<BaseTexture> = null;
+
+    /** @internal */
+    public set thinWalledScatterStrengthTexture(value: Nullable<BaseTexture>) {
+        this._thinWalledScatterStrengthTexture = value;
+    }
+
+    /** @internal */
+    public get thinWalledScatterStrengthTexture(): Nullable<BaseTexture> {
+        return this._thinWalledScatterStrengthTexture;
     }
 
     /**
@@ -789,6 +906,32 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
         this._material.backgroundRefractionTexture = value;
     }
 
+    // ========================================
+    // VOLUME PROPERTIES
+    // ========================================
+
+    /**
+     * Configures volume properties for OpenPBR material.
+     */
+    public configureVolume(): void {
+        // If we're configuring volume, we assume the material is not thin-walled (i.e. it's volumetric).
+        this._material.geometryThinWalled = 0.0;
+    }
+
+    /**
+     * Sets whether the material is thin-walled (i.e. non-volumetric) or not.
+     */
+    public set geometryThinWalled(value: boolean) {
+        this._material.geometryThinWalled = value ? 1.0 : 0.0;
+    }
+
+    /**
+     * Gets whether the material is thin-walled (i.e. non-volumetric) or not.
+     */
+    public get geometryThinWalled(): boolean {
+        return this._material.geometryThinWalled ? true : false;
+    }
+
     /**
      * Sets the thickness texture.
      * @param value The thickness texture or null
@@ -814,41 +957,33 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * Configures subsurface properties for PBR material
      */
     public configureSubsurface(): void {
-        // TODO
-    }
-
-    /**
-     * Sets the extinction coefficient of the volume.
-     * @param value The extinction coefficient as a Vector3
-     */
-    public set extinctionCoefficient(value: Vector3) {
-        this._extinctionCoefficient = value;
-    }
-
-    /**
-     * Gets the extinction coefficient of the volume.
-     */
-    public get extinctionCoefficient(): Vector3 {
-        return this._extinctionCoefficient;
+        // glTF diffuse transmission is thin-walled (before volume extension is applied) will map to the subsurface slab
+        this._material.geometryThinWalled = 1.0;
+        //  and, without a volume extension, diffuse transmission is fully transmitting, like having scatter aniso = +1.
+        this._material.subsurfaceScatterAnisotropy = 1.0;
     }
 
     /**
      * Sets the subsurface weight
      */
     public set subsurfaceWeight(value: number) {
-        // TODO
+        this._material.subsurfaceWeight = value;
     }
 
     public get subsurfaceWeight(): number {
-        // TODO
-        return 0;
+        return this._material.subsurfaceWeight;
     }
 
     /**
      * Sets the subsurface weight texture
      */
     public set subsurfaceWeightTexture(value: Nullable<BaseTexture>) {
-        // TODO
+        this._material.subsurfaceWeightTexture = value;
+        this._material._useSubsurfaceWeightFromTextureAlpha = true;
+    }
+
+    public get subsurfaceWeightTexture(): Nullable<BaseTexture> {
+        return this._material.subsurfaceWeightTexture;
     }
 
     /**
@@ -856,7 +991,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * @param value The subsurface tint color as a Color3
      */
     public set subsurfaceColor(value: Color3) {
-        // TODO
+        this._material.subsurfaceColor = value;
     }
 
     /**
@@ -864,30 +999,31 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * @param value The subsurface tint texture or null
      */
     public set subsurfaceColorTexture(value: Nullable<BaseTexture>) {
-        // TODO
+        this._material.subsurfaceColorTexture = value;
+    }
+
+    private _diffuseTransmissionTint: Color3 = Color3.White();
+    private _diffuseTransmissionTintTexture: Nullable<BaseTexture> = null;
+
+    /**
+     * Sets the diffuse transmission tint of the material
+     */
+    public set diffuseTransmissionTint(value: Color3) {
+        this._diffuseTransmissionTint = value;
     }
 
     /**
-     * Sets the surface tint of the material (when using subsurface scattering)
+     * Gets the diffuse transmission tint of the material
      */
-    public set subsurfaceConstantTint(value: Color3) {
-        // There is no equivalent in OpenPBR
-        // Maybe multiply this by subsurfaceColor?
+    public get diffuseTransmissionTint(): Color3 {
+        return this._diffuseTransmissionTint;
     }
 
     /**
-     * Gets the surface tint of the material (when using subsurface scattering)
+     * Sets the diffuse transmission tint texture of the material
      */
-    public get subsurfaceConstantTint(): Color3 {
-        return Color3.White();
-    }
-
-    /**
-     * Sets the surface tint texture of the material (when using subsurface scattering)
-     */
-    public set subsurfaceConstantTintTexture(value: Nullable<BaseTexture>) {
-        // There is no equivalent in OpenPBR
-        // Maybe multiply this by subsurfaceColorTexture?
+    public set diffuseTransmissionTintTexture(value: Nullable<BaseTexture>) {
+        this._diffuseTransmissionTintTexture = value;
     }
 
     /**
@@ -895,8 +1031,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * subsurfaceRadiusScale * subsurfaceRadius gives the mean free path per color channel.
      */
     public get subsurfaceRadius(): number {
-        // TODO
-        return 0;
+        return this._material.subsurfaceRadius;
     }
 
     /**
@@ -905,7 +1040,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * @param value The subsurface radius value
      */
     public set subsurfaceRadius(value: number) {
-        // TODO
+        this._material.subsurfaceRadius = value;
     }
 
     /**
@@ -913,8 +1048,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * subsurfaceRadiusScale * subsurfaceRadius gives the mean free path per color channel.
      */
     public get subsurfaceRadiusScale(): Color3 {
-        // TODO
-        return Color3.White();
+        return this._material.subsurfaceRadiusScale;
     }
 
     /**
@@ -923,7 +1057,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * @param value The subsurface radius scale as a Color3
      */
     public set subsurfaceRadiusScale(value: Color3) {
-        // TODO
+        this._material.subsurfaceRadiusScale = value;
     }
 
     /**
@@ -931,7 +1065,15 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * @param value The anisotropy intensity value
      */
     public set subsurfaceScatterAnisotropy(value: number) {
-        // TODO
+        this._material.subsurfaceScatterAnisotropy = value;
+    }
+
+    /**
+     * Does this material have a translucent surface (i.e. either transmission or subsurface)?
+     * @returns True if the material is translucent, false otherwise
+     */
+    public isTranslucent(): boolean {
+        return this.transmissionWeight > 0 || this.subsurfaceWeight > 0;
     }
 
     // ========================================
@@ -1183,6 +1325,437 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     public set geometryCoatNormalTextureScale(value: number) {
         if (this._material.geometryCoatNormalTexture) {
             this._material.geometryCoatNormalTexture.level = value;
+        }
+    }
+
+    /**
+     * Finalizes material properties after all loading is complete.
+     * @param loader The glTF loader; `loader._disposed` is polled between texture passes to bail early on dispose.
+     */
+    public async finalizeAsync(loader: GLTFLoader): Promise<void> {
+        // Do final configuration for the material to handle any interactions/dependencies between properties that we had to defer until all properties were loaded.
+
+        // Thin-walled scatter: KHR_materials_scatter explicitly stages scatter strength S. Only staged
+        // values are converted; live material values may have been changed by user code in
+        // onMaterialLoadedObservable, which fires before finalization.
+        // This must run before the diffuse-transmission-tint block which reads subsurfaceWeight.
+        const thinScatterStrength = this._thinWalledScatterStrengthFactor;
+        const thinScatterTex = this._thinWalledScatterStrengthTexture;
+        this._thinWalledScatterStrengthFactor = null;
+        this._thinWalledScatterStrengthTexture = null;
+        if (thinScatterStrength !== null && !this._diffuseTransmissionTint.equals(Color3.White())) {
+            // Tinted diffuse transmission: use the scatter strength directly as the subsurface weight.
+            this.subsurfaceWeight = thinScatterStrength;
+            if (thinScatterTex) {
+                this.subsurfaceWeightTexture = thinScatterTex;
+            }
+        } else if (thinScatterStrength !== null && (thinScatterStrength > 0 || thinScatterTex)) {
+            // Compute final transmission_weight = T*(1-S) and subsurface_weight = T*S/(1-T*(1-S)).
+            const transmissionFactor = this.transmissionWeight;
+            const transmissionTex = this.transmissionWeightTexture;
+            const scatterStrength = thinScatterStrength;
+            const scatterTex = thinScatterTex;
+
+            const weights = await ThinWalledScatterWeightsAsync(
+                `${this._material.name}`,
+                CreateTextureWithFactorOperand(transmissionTex, new Color4(transmissionFactor, transmissionFactor, transmissionFactor, 1.0), TextureChannel.R),
+                CreateTextureWithFactorOperand(scatterTex, new Color4(scatterStrength, scatterStrength, scatterStrength, 1.0), TextureChannel.A),
+                this._material.getScene()
+            );
+
+            if (loader._disposed) {
+                weights.transmission.dispose?.();
+                weights.subsurface.dispose?.();
+                return;
+            }
+
+            this.transmissionWeight = weights.transmission.factor?.r ?? transmissionFactor * (1.0 - scatterStrength);
+            if (weights.transmission.texture) {
+                this.transmissionWeight = 1.0;
+                this.transmissionWeightTexture = weights.transmission.texture;
+                this._disposeTextureIfUnused(loader, transmissionTex);
+            }
+
+            this.subsurfaceWeight = weights.subsurface.factor?.r ?? 0.0;
+            if (weights.subsurface.texture) {
+                const oldSubsurfaceWeightTexture = this.subsurfaceWeightTexture;
+                this.subsurfaceWeight = 1.0;
+                this.subsurfaceWeightTexture = weights.subsurface.texture;
+                this._material._useSubsurfaceWeightFromTextureAlpha = false;
+                this._disposeTextureIfUnused(loader, oldSubsurfaceWeightTexture);
+            }
+            this._disposeTextureIfUnused(loader, scatterTex);
+        } else {
+            this._disposeTextureIfUnused(loader, thinScatterTex);
+        }
+
+        // KHR_materials_scatter supplies multi-scatter albedo, while OpenPBR 1.1 expects the
+        // scattering coefficient multiplied by transmission depth. Bake the nonlinear conversion
+        // to single-scatter albedo into the texture, then keep extinctionCoefficient * depth in the
+        // material factor so their product has the representation expected by OpenPBR.
+        if (this._volumetricScatterStrengthFactor !== null) {
+            const colorTex = this.transmissionScatterTexture;
+            const colorFactor = this.transmissionScatter;
+            const strengthTex = this._volumetricScatterStrengthTexture;
+            const scatterStrength = this._volumetricScatterStrengthFactor;
+            // Fuse the strength scale into the conversion so the small multi-scatter product is not
+            // quantized to an unsigned-byte intermediate before the nonlinear conversion.
+            const singleScatter = await MultiScatterToSingleScatterAlbedoAsync(
+                `single-scatter (${this._material.name})`,
+                CreateTextureWithFactorOperand(colorTex, colorFactor.toColor4(), TextureChannel.RGBA, GetColorTextureSpace(colorTex)),
+                this._material.getScene(),
+                this._material.transmissionScatterAnisotropy,
+                CreateTextureWithFactorOperand(strengthTex, new Color4(scatterStrength, scatterStrength, scatterStrength, 1.0), TextureChannel.A)
+            );
+            if (loader._disposed) {
+                singleScatter.dispose?.();
+                this._disposeTextureIfUnused(loader, strengthTex);
+                return;
+            }
+            this._volumetricScatterStrengthFactor = null;
+            this._volumetricScatterStrengthTexture = null;
+
+            // OpenPBR transmission_scatter is scatterCoefficient * depth which is equivalent to extinctionCoefficient * ssAlbedo * depth.
+            const extinctionTimesDepth = new Color3(
+                -Math.log(Math.max(this.transmissionColor.r, 1e-7)),
+                -Math.log(Math.max(this.transmissionColor.g, 1e-7)),
+                -Math.log(Math.max(this.transmissionColor.b, 1e-7))
+            );
+            if (singleScatter.texture) {
+                this.transmissionScatter = extinctionTimesDepth;
+                this.transmissionScatterTexture = singleScatter.texture;
+            } else if (singleScatter.factor) {
+                this.transmissionScatter.set(
+                    extinctionTimesDepth.r * singleScatter.factor.r,
+                    extinctionTimesDepth.g * singleScatter.factor.g,
+                    extinctionTimesDepth.b * singleScatter.factor.b
+                );
+            }
+            this._disposeTextureIfUnused(loader, colorTex);
+            this._disposeTextureIfUnused(loader, strengthTex);
+        }
+
+        // If the material is volumetric, we may need to create a coat layer to handle the surface tint.
+        if ((this._diffuseTransmissionTint && !this._diffuseTransmissionTint.equals(Color3.White())) || this._diffuseTransmissionTintTexture) {
+            if (this._material.geometryThinWalled) {
+                // Use the subsurface slab for surface tinting.
+                this.subsurfaceColor = this._diffuseTransmissionTint;
+                this.subsurfaceColorTexture = this._diffuseTransmissionTintTexture;
+            } else {
+                // Otherwise, we have volumetric attenuation so we need to use the coat layer to preserve the base color tinting of glTF.
+                await this.copySurfaceToCoatAsync(
+                    loader,
+                    this.subsurfaceWeight,
+                    this.subsurfaceWeightTexture,
+                    TextureChannel.A,
+                    this._diffuseTransmissionTint,
+                    this._diffuseTransmissionTintTexture,
+                    true
+                );
+                if (loader._disposed) {
+                    return;
+                }
+            }
+        }
+        // If the material has transmission, we need to use the base color to tint the transmission.
+        if (this.transmissionWeight > 0) {
+            if (this._material.geometryThinWalled || this._material.transmissionDepth === 0) {
+                // If the material is thin-walled or has no attenuation depth, we can use the base color as the transmission color directly.
+                this._material.transmissionColor = this._material.baseColor;
+                this._material.transmissionColorTexture = this._material.baseColorTexture;
+            } else if (!this.baseColor.equals(Color3.White()) || this.baseColorTexture !== null) {
+                // Otherwise, we have volumetric attenuation so we need to use the coat layer to preserve the base color tinting of glTF.
+                await this.copySurfaceToCoatAsync(loader, this.transmissionWeight, this.transmissionWeightTexture, TextureChannel.R, this.baseColor, this.baseColorTexture, false);
+                if (loader._disposed) {
+                    return;
+                }
+            }
+        }
+
+        if (this._specWorkflow) {
+            // To convert from spec-gloss to OpenPBR, we'll grab the specular color's alpha channel (which contains glossiness) and
+            // invert it to get roughness.
+            const newRoughnessTexture = await InvertTextureAsync(
+                "newRoughnessTexture (" + this._material.name + ")",
+                await ExtractChannelAsync(
+                    "glossiness (" + this._material.name + ")",
+                    CreateTextureWithFactorOperand(
+                        this.specularColorTexture,
+                        new Color4(this.specularColor.r, this.specularColor.g, this.specularColor.b, this.glossiness),
+                        TextureChannel.A,
+                        TextureColorSpace.Linear
+                    ),
+                    TextureChannel.A,
+                    this._material.getScene(),
+                    TextureColorSpace.Linear,
+                    ChannelMask.R
+                ),
+                this._material.getScene(),
+                ChannelMask.R,
+                TextureColorSpace.Linear,
+                ChannelMask.R
+            );
+            if (loader._disposed) {
+                newRoughnessTexture.texture?.dispose();
+                return;
+            }
+            this.specularRoughnessTexture = newRoughnessTexture.texture;
+            this.specularRoughness = newRoughnessTexture.factor ? newRoughnessTexture.factor.r : 1.0;
+
+            // Metallic = max(linearize(specular).rgb). The specular texture is sRGB so we must linearize it
+            // first, unless it was loaded into an sRGB buffer. The factor is already linear per convention.
+            // We store metallic as linear (no outputColorSpace) because it is a data/scalar value;
+            // encoding it as sRGB would corrupt it when it is used as the lerp t below.
+            const newMetallic = await ExtractMaxChannelAsync(
+                "metallicTexture (" + this._material.name + ")",
+                CreateTextureWithFactorOperand(this.specularColorTexture, this.specularColor.toColor4(), TextureChannel.RGBA, GetColorTextureSpace(this.specularColorTexture)),
+                this._material.getScene(),
+                false,
+                TextureColorSpace.SRGB,
+                ChannelMask.RGB
+            );
+            if (loader._disposed) {
+                newMetallic.texture?.dispose();
+                return;
+            }
+            this.baseMetalnessTexture = newMetallic.texture;
+            this.baseMetalness = newMetallic.factor ? newMetallic.factor.r : 1.0;
+
+            // base_color = lerp(diffuse, specular, metallic).
+            // Strip dispose before passing newMetallic as t — its texture is already owned by the
+            // material (baseMetalnessTexture) and must not be released after the lerp pass.
+            const newBaseColor = await LerpTexturesAsync(
+                "newBaseColor (" + this._material.name + ")",
+                CreateTextureWithFactorOperand(this.baseColorTexture, this.baseColor.toColor4(), TextureChannel.RGBA, GetColorTextureSpace(this.baseColorTexture)),
+                CreateTextureWithFactorOperand(this.specularColorTexture, this.specularColor.toColor4(), TextureChannel.RGBA, GetColorTextureSpace(this.specularColorTexture)),
+                { ...newMetallic, dispose: undefined, colorSpace: TextureColorSpace.Linear },
+                this._material.getScene(),
+                TextureColorSpace.SRGB,
+                ChannelMask.RGB
+            );
+            if (loader._disposed) {
+                newBaseColor.texture?.dispose();
+                return;
+            }
+            const oldBaseColorTexture = this.baseColorTexture;
+            this.baseColorTexture = newBaseColor.texture;
+            this.baseColor = newBaseColor.factor ? new Color3(newBaseColor.factor.r, newBaseColor.factor.g, newBaseColor.factor.b) : Color3.White();
+            this._disposeTextureIfUnused(loader, oldBaseColorTexture);
+
+            const oldSpecularColorTexture = this.specularColorTexture;
+            this.specularColorTexture = null;
+            this._disposeTextureIfUnused(loader, oldSpecularColorTexture);
+        }
+    }
+
+    /**
+     * Disposes a texture that has been replaced on this material, unless another slot on this
+     * material (or on any other material created by the loader) still references it.
+     * Must be called after the texture has been removed from the slot being replaced.
+     * @param loader The glTF loader that created the materials
+     * @param texture The replaced texture
+     */
+    private _disposeTextureIfUnused(loader: GLTFLoader, texture: Nullable<BaseTexture>): void {
+        if (texture && !loader._isTextureUsedByMaterials(texture)) {
+            texture.dispose();
+        }
+    }
+
+    private async copySurfaceToCoatAsync(
+        loader: GLTFLoader,
+        weight: number,
+        weightTexture: Nullable<BaseTexture>,
+        weightTextureChannel: TextureChannel,
+        color: Color3,
+        colorTexture: Nullable<BaseTexture>,
+        diffuseTransmission: boolean = false
+    ): Promise<void> {
+        // Blend coat properties using:
+        // New coat will cover all areas that previously had coat or transmission.
+        //   new_coat_weight = max(weight, existing_coat_weight)
+        // New coat color is the multiplication of the base color tint and the existing coat tint, each blended by their respective weights:
+        //   new_coat_color  = lerp(white, existing_coat_color, existing_coat_weight)
+        //                   * lerp(white, color, weight)
+        // Snapshot the original coat properties before mutating them, so both lerps
+        // use the pre-merge values (the first lerp blends the *existing* coat color
+        // by the *existing* coat weight; we must not use the merged weight here).
+        const origCoatWeight = this._material.coatWeight;
+        const origCoatWeightTexture = this._material.coatWeightTexture;
+        const origCoatColor = this._material.coatColor.clone();
+        const origCoatColorTexture = this._material.coatColorTexture;
+        const origCoatNormalTexture = this._material.geometryCoatNormalTexture;
+
+        const origCoatWeightCol4 = new Color4(origCoatWeight, origCoatWeight, origCoatWeight, origCoatWeight);
+        const weightCol4 = new Color4(weight, weight, weight, weight);
+
+        // Textures removed from material slots are collected here and disposed only at the end, because
+        // they may still be needed as inputs to later passes (e.g. origCoatWeightTexture, or a packed
+        // texture that is shared between several coat slots).
+        const replacedTextures = new Set<BaseTexture>();
+        if (origCoatWeightTexture) {
+            replacedTextures.add(origCoatWeightTexture);
+        }
+
+        this.coatWeightTexture = null;
+        this.coatWeight = 1.0;
+
+        const results = await Promise.allSettled([
+            LerpTexturesAsync(
+                "lerpExistingCoat",
+                CreateTextureWithFactorOperand(null, new Color4(1, 1, 1, 1)),
+                CreateTextureWithFactorOperand(origCoatColorTexture, origCoatColor.toColor4(), TextureChannel.RGBA, GetColorTextureSpace(origCoatColorTexture)),
+                CreateTextureWithFactorOperand(origCoatWeightTexture, origCoatWeightCol4, TextureChannel.R),
+                this._material.getScene(),
+                TextureColorSpace.SRGB
+            ),
+            LerpTexturesAsync(
+                "lerpSurfaceColor",
+                CreateTextureWithFactorOperand(null, new Color4(1, 1, 1, 1)),
+                CreateTextureWithFactorOperand(colorTexture, color.toColor4(), TextureChannel.RGBA, GetColorTextureSpace(colorTexture)),
+                CreateTextureWithFactorOperand(weightTexture, weightCol4, weightTextureChannel),
+                this._material.getScene(),
+                TextureColorSpace.SRGB
+            ),
+        ]);
+        const rejected = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+        if (rejected) {
+            for (const r of results) {
+                if (r.status === "fulfilled") {
+                    r.value.texture?.dispose();
+                }
+            }
+            throw rejected.reason;
+        }
+        const [lerpCoatColor, lerpSurfaceColor] = results.map(
+            (r) => (r as PromiseFulfilledResult<(typeof results)[number] extends PromiseSettledResult<infer T> ? T : never>).value
+        );
+        if (loader._disposed) {
+            lerpCoatColor.texture?.dispose();
+            lerpSurfaceColor.texture?.dispose();
+            return;
+        }
+
+        const newCoatColor = await MultiplyTexturesAsync(
+            "newCoatColor (" + this._material.name + ")",
+            lerpCoatColor,
+            lerpSurfaceColor,
+            this._material.getScene(),
+            TextureColorSpace.SRGB
+        );
+        if (loader._disposed) {
+            newCoatColor.texture?.dispose();
+            return;
+        }
+
+        if (newCoatColor.texture) {
+            this.coatColorTexture = newCoatColor.texture;
+            this.coatColor = Color3.White();
+        } else if (newCoatColor.factor) {
+            this.coatColorTexture = null;
+            this.coatColor.fromArray([newCoatColor.factor.r, newCoatColor.factor.g, newCoatColor.factor.b]);
+        }
+        if (origCoatColorTexture) {
+            replacedTextures.add(origCoatColorTexture);
+        }
+
+        const newCoatIor = await LerpTexturesAsync(
+            "newCoatIor (" + this._material.name + ")",
+            CreateTextureWithFactorOperand(null, new Color4(this._material.specularIor, this._material.specularIor, this._material.specularIor, 1.0), TextureChannel.R),
+            CreateTextureWithFactorOperand(null, new Color4(this.coatIor, this.coatIor, this.coatIor, 1.0), TextureChannel.R),
+            CreateTextureWithFactorOperand(origCoatWeightTexture, origCoatWeightCol4, TextureChannel.R),
+            this._material.getScene()
+        );
+        if (loader._disposed) {
+            newCoatIor.texture?.dispose();
+            return;
+        }
+        this.coatIor = newCoatIor.factor ? newCoatIor.factor.r : this.coatIor;
+
+        const newCoatRoughness = await LerpTexturesAsync(
+            "newCoatRoughness (" + this._material.name + ")",
+            CreateTextureWithFactorOperand(
+                this.specularRoughnessTexture,
+                new Color4(this.specularRoughness, this.specularRoughness, this.specularRoughness, 1.0),
+                TextureChannel.G
+            ),
+            CreateTextureWithFactorOperand(this.coatRoughnessTexture, new Color4(this.coatRoughness, this.coatRoughness, this.coatRoughness, 1.0), TextureChannel.G),
+            CreateTextureWithFactorOperand(origCoatWeightTexture, origCoatWeightCol4, TextureChannel.R),
+            this._material.getScene()
+        );
+        if (loader._disposed) {
+            newCoatRoughness.texture?.dispose();
+            return;
+        }
+        const oldCoatRoughnessTexture = this.coatRoughnessTexture;
+        this.coatRoughness = newCoatRoughness.factor ? newCoatRoughness.factor.r : 1.0;
+        this.coatRoughnessTexture = newCoatRoughness.texture;
+        if (oldCoatRoughnessTexture) {
+            replacedTextures.add(oldCoatRoughnessTexture);
+        }
+
+        const newCoatDarkening = await LerpTexturesAsync(
+            "newCoatDarkening (" + this._material.name + ")",
+            CreateTextureWithFactorOperand(null, new Color4(0, 0, 0, 1.0), TextureChannel.R),
+            CreateTextureWithFactorOperand(null, new Color4(this.coatDarkening, this.coatDarkening, this.coatDarkening, 1.0), TextureChannel.R),
+            CreateTextureWithFactorOperand(origCoatWeightTexture, origCoatWeightCol4, TextureChannel.R),
+            this._material.getScene()
+        );
+        if (loader._disposed) {
+            newCoatDarkening.texture?.dispose();
+            return;
+        }
+        this.coatDarkening = newCoatDarkening.factor ? newCoatDarkening.factor.r : this.coatDarkening;
+
+        if (diffuseTransmission) {
+            const newSpecularRoughness = await LerpTexturesAsync(
+                "newSpecularRoughness (" + this._material.name + ")",
+                CreateTextureWithFactorOperand(
+                    this.specularRoughnessTexture,
+                    new Color4(this._material.specularRoughness, this._material.specularRoughness, this._material.specularRoughness, 1.0),
+                    TextureChannel.G
+                ),
+                CreateTextureWithFactorOperand(null, new Color4(1, 1, 1, 1.0), TextureChannel.R),
+                CreateTextureWithFactorOperand(weightTexture, weightCol4, weightTextureChannel),
+                this._material.getScene()
+            );
+            if (loader._disposed) {
+                newSpecularRoughness.texture?.dispose();
+                return;
+            }
+            const oldSpecularRoughnessTexture = this.specularRoughnessTexture;
+            this.specularRoughness = newSpecularRoughness.factor ? newSpecularRoughness.factor.r : 1.0;
+            this.specularRoughnessTexture = newSpecularRoughness.texture;
+            if (oldSpecularRoughnessTexture) {
+                replacedTextures.add(oldSpecularRoughnessTexture);
+            }
+        }
+
+        if (origCoatNormalTexture || this.geometryNormalTexture) {
+            const newCoatNormal = await LerpTexturesAsync(
+                "newCoatNormal (" + this._material.name + ")",
+                CreateTextureWithFactorOperand(
+                    this.geometryNormalTexture,
+                    this.geometryNormalTexture ? new Color4(1, 1, 1, 1) : new Color4(0.5, 0.5, 1.0, 1.0),
+                    TextureChannel.RGBA
+                ),
+                CreateTextureWithFactorOperand(origCoatNormalTexture, origCoatNormalTexture ? new Color4(1, 1, 1, 1) : new Color4(0.5, 0.5, 1.0, 1.0), TextureChannel.RGBA),
+                CreateTextureWithFactorOperand(origCoatWeightTexture, origCoatWeightCol4, TextureChannel.R),
+                this._material.getScene()
+            );
+            if (loader._disposed) {
+                newCoatNormal.texture?.dispose();
+                return;
+            }
+            if (newCoatNormal.texture) {
+                this.geometryCoatNormalTexture = newCoatNormal.texture;
+                if (origCoatNormalTexture) {
+                    replacedTextures.add(origCoatNormalTexture);
+                }
+            }
+        }
+
+        for (const texture of replacedTextures) {
+            this._disposeTextureIfUnused(loader, texture);
         }
     }
 }

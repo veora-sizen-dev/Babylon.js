@@ -1,38 +1,51 @@
 /* eslint-disable jsdoc/require-jsdoc */
-import { DecodeBase64ToBinary, Logger } from "@dev/core";
-import type { GlobalState } from "../globalState";
+import { Logger } from "@dev/core";
+import { type GlobalState } from "../globalState";
 import { Utilities } from "./utilities";
-import { ReadLastLocal } from "./localSession";
-import type { SnippetData, SnippetPayload } from "./snippet";
-import { ManifestVersion, type V2Manifest } from "./snippet";
+import { ReadLastLocal, WriteLastLocal } from "./localSession";
+import { ManifestVersion } from "./snippet";
+import { FetchSnippet, ParseSnippetResponse, PlaygroundDocumentRequiresPreviewError, type ISnippetServerResponse, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
 
-const PlaygroundLoadTimeoutMs = 15000;
 const HydrationObserverTimeoutMs = 10000;
 
-const DecodeBase64ToString = (base64Data: string): string => {
-    return atob(base64Data);
-};
+interface IRestartDraft {
+    token: string;
+    revision: string;
+}
 
-// Taken from 5.X StringUtils and added so that older playgrounds can still be loaded
-// This can be removed once we no longer support loading playgrounds older than 5.X
-const DecodeBase64ToBinaryReproduced = (base64Data: string): ArrayBuffer => {
-    const decodedString = DecodeBase64ToString(base64Data);
-    const bufferLength = decodedString.length;
-    const bufferView = new Uint8Array(new ArrayBuffer(bufferLength));
-
-    for (let i = 0; i < bufferLength; i++) {
-        bufferView[i] = decodedString.charCodeAt(i);
+export function ReloadWithLocalDraft(state: GlobalState) {
+    if (state.loadingCodeInProgress || state.unsupportedPlaygroundDocument) {
+        throw new Error("Open a legacy document or choose New before reloading.");
     }
+    const saved = WriteLastLocal(state);
+    if (!saved || ReadLastLocal(state) !== saved) {
+        throw new Error("Could not save the editor draft locally. Copy your work before reloading.");
+    }
+    const draft: IRestartDraft = { token: state.currentSnippetToken, revision: state.currentSnippetRevision };
+    history.replaceState({ ...history.state, playgroundRestartDraft: draft }, "");
+    location.reload();
+}
 
-    return bufferView.buffer;
-};
 export class LoadManager {
     private _previousHash = "";
+    private _importRequest = 0;
 
     public constructor(public globalState: GlobalState) {
         // Check the url to prepopulate data
-        this._checkHash();
+        if (!this._restoreRestartDraft()) {
+            this._checkHash();
+        }
         window.addEventListener("hashchange", () => this._checkHash());
+        window.addEventListener("popstate", (event) => {
+            if (!location.hash && event.state?.playgroundUntitled === true) {
+                globalState.onRestoreUntitledDocumentObservable.notifyObservers();
+            } else if (!location.hash) {
+                this._checkHash();
+            }
+        });
+        globalState.onDocumentResetObservable.add(() => {
+            this._previousHash = "";
+        });
 
         globalState.onLoadRequiredObservable.add((id) => {
             globalState.onDisplayWaitRingObservable.notifyObservers(true);
@@ -47,15 +60,83 @@ export class LoadManager {
         });
 
         globalState.onLocalLoadRequiredObservable.add(async () => {
-            globalState.onDisplayWaitRingObservable.notifyObservers(true);
-            const json = await this._pickJsonFileAsync();
-            if (json) {
-                location.hash = "";
-                this._processJsonPayload(json);
-            } else {
-                globalState.onDisplayWaitRingObservable.notifyObservers(false);
-            }
+            await this._importLocalFileAsync();
         });
+    }
+
+    private _restoreRestartDraft() {
+        const draft = history.state?.playgroundRestartDraft as IRestartDraft | undefined;
+        if (!draft) {
+            return false;
+        }
+        const entryState = { ...history.state };
+        delete entryState.playgroundRestartDraft;
+        history.replaceState(entryState, "");
+        const state = this.globalState;
+        state.currentSnippetToken = draft.token;
+        state.currentSnippetRevision = draft.revision;
+        const json = ReadLastLocal(state);
+        if (!json) {
+            Logger.Error("The saved Playground restart draft is missing.");
+            state.currentSnippetToken = "";
+            state.currentSnippetRevision = "";
+            return false;
+        }
+        this._previousHash = draft.token ? `#${draft.token}#${draft.revision || "0"}` : "";
+        state.loadingCodeInProgress = true;
+        this._processJsonPayloadFromString(json, true);
+        return true;
+    }
+
+    private async _importLocalFileAsync() {
+        const state = this.globalState;
+        const generation = state.documentGeneration;
+        const request = ++this._importRequest;
+        const isCurrent = () => generation === state.documentGeneration && request === this._importRequest;
+        const json = await this._pickJsonFileAsync();
+        if (json === null || !isCurrent()) {
+            return;
+        }
+
+        let result;
+        try {
+            result = await this._parsePlaygroundPayloadAsync(json, "local#0");
+        } catch (error) {
+            if (isCurrent()) {
+                if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+                    state.resetDocument();
+                    this._showUnsupportedDocument();
+                } else {
+                    const message = error instanceof Error ? error.message : "Failed to import the playground snippet.";
+                    Logger.Error(message);
+                    state.onErrorObservable.notifyObservers({ message });
+                }
+            }
+            return;
+        }
+        if (!isCurrent()) {
+            return;
+        }
+
+        state.resetDocument();
+        const importGeneration = state.documentGeneration;
+        state.loadingCodeInProgress = true;
+        state.onDisplayWaitRingObservable.notifyObservers(true);
+        try {
+            await this._processPlaygroundResultAsync(result, importGeneration, false);
+        } catch (error) {
+            if (importGeneration === state.documentGeneration) {
+                this._notifyLoadFailure(error instanceof Error ? error.message : "Failed to load the imported playground snippet.");
+            }
+        }
+    }
+
+    private _showUnsupportedDocument() {
+        this.globalState.currentSnippetToken = "";
+        this.globalState.currentSnippetRevision = "";
+        this.globalState.loadingCodeInProgress = false;
+        this.globalState.setUnsupportedPlaygroundDocument("This V3 snippet cannot run in the legacy Playground.");
+        this.globalState.onDisplayWaitRingObservable.notifyObservers(false);
     }
 
     private _notifyLoadFailure(message: string) {
@@ -66,18 +147,13 @@ export class LoadManager {
         this.globalState.onErrorObservable.notifyObservers({ message });
     }
 
-    private _processJsonPayload(data: string, suppressEngineSwitchDialog = false) {
-        // eslint-disable-next-line github/no-then
-        void this._processJsonPayloadAsync(data, suppressEngineSwitchDialog).catch((error) => {
-            const message = error instanceof Error ? error.message : "Failed to process the playground snippet.";
-            this._notifyLoadFailure(message);
-        });
-    }
-
-    private async _waitForHydrationObserverAsync() {
+    private async _waitForHydrationObserverAsync(generation: number) {
         const startTime = Date.now();
 
         while (!this.globalState.onV2HydrateRequiredObservable.hasObservers()) {
+            if (generation !== this.globalState.documentGeneration) {
+                return false;
+            }
             if (Date.now() - startTime >= HydrationObserverTimeoutMs) {
                 this._notifyLoadFailure("The playground editor timed out while preparing the loaded snippet.");
                 return false;
@@ -171,217 +247,171 @@ export class LoadManager {
                 pgHash = match[1] + "#" + match[3];
                 parent.location.hash = pgHash;
             }
-            this._previousHash = pgHash;
-            this._loadPlayground(pgHash.substring(1), suppressEngineSwitchDialog);
+            if (this._previousHash !== pgHash) {
+                this._previousHash = pgHash;
+                this._loadPlayground(pgHash.substring(1), suppressEngineSwitchDialog);
+            }
+        } else if (!location.hash && this._previousHash) {
+            this._importRequest++;
+            if (this.globalState.loadingCodeInProgress || this.globalState.unsupportedPlaygroundDocument) {
+                this.globalState.resetDocument();
+            } else {
+                this._previousHash = "";
+            }
         }
     }
 
-    // These are potential variables defined by existing Playgrounds
-    // That need to be exported in order to work in V2 format
-    private readonly _jsFunctions = [
-        "delayCreateScene",
-        "createScene",
-        "CreateScene",
-        "createscene",
+    /**
+     * Processes a parsed playground snippet result from the snippet loader,
+     * applying engine switch logic and hydrating the editor.
+     * @param result - The parsed playground snippet result
+     * @param generation - The load that produced this result
+     * @param suppressEngineSwitchDialog - Whether to suppress the engine switch dialog
+     */
+    private async _processPlaygroundResultAsync(result: IPlaygroundSnippetResult, generation: number, suppressEngineSwitchDialog: boolean) {
+        // Apply metadata
+        this.globalState.currentSnippetTitle = result.metadata.name || "";
+        this.globalState.currentSnippetDescription = result.metadata.description || "";
+        this.globalState.currentSnippetTags = result.metadata.tags || "";
 
-        // Engine
-        "createEngine",
-    ];
-    private async _processJsonPayloadAsync(data: string, suppressEngineSwitchDialog = false) {
-        const snippet = JSON.parse(data) as SnippetData;
-        // Check if title / descr / tags are already set
-        if (snippet.name != null && snippet.name != "") {
-            this.globalState.currentSnippetTitle = snippet.name;
-        } else {
-            this.globalState.currentSnippetTitle = "";
-        }
-
-        if (snippet.description != null && snippet.description != "") {
-            this.globalState.currentSnippetDescription = snippet.description;
-        } else {
-            this.globalState.currentSnippetDescription = "";
-        }
-
-        if (snippet.tags != null && snippet.tags != "") {
-            this.globalState.currentSnippetTags = snippet.tags;
-        } else {
-            this.globalState.currentSnippetTags = "";
-        }
-
-        // Extract code
-        const payload = JSON.parse(snippet.jsonPayload ?? snippet.payload ?? "") as SnippetPayload;
-        let code: string = payload.code.toString();
-
-        if (payload.unicode) {
-            // Need to decode
-            const encodedData = payload.unicode;
-            const decoder = new TextDecoder("utf8");
-
-            code = decoder.decode((DecodeBase64ToBinary || DecodeBase64ToBinaryReproduced)(encodedData));
-        }
-
-        // check the engine
-        if (payload.engine && ["WebGL1", "WebGL2", "WebGPU"].includes(payload.engine)) {
-            const targetEngine = payload.engine;
-            // check if an engine is forced in the URL
+        // Check the engine
+        if (result.engineType && ["WebGL1", "WebGL2", "WebGPU"].includes(result.engineType)) {
+            const targetEngine = result.engineType;
             const url = new URL(window.location.href);
             const engineInURL = url.searchParams.get("engine") || url.search.includes("webgpu");
-            // get the current engine
             const currentEngine = Utilities.ReadStringFromStore("engineVersion", "WebGL2", true);
             if (!engineInURL && currentEngine !== targetEngine && !suppressEngineSwitchDialog) {
-                if (
-                    await this.globalState.showEngineSwitchDialogAsync({
-                        currentEngine,
-                        targetEngine,
-                    })
-                ) {
+                const switchEngine = await this.globalState.showEngineSwitchDialogAsync({ currentEngine, targetEngine });
+                if (generation !== this.globalState.documentGeneration) {
+                    return;
+                }
+                if (switchEngine) {
                     Utilities.StoreStringToStore("engineVersion", targetEngine, true);
                     this.globalState.onEngineChangedObservable.notifyObservers(targetEngine);
                 }
             }
         }
 
-        try {
-            const manifestPayload = JSON.parse(code);
-            if (manifestPayload && manifestPayload.files && typeof manifestPayload.files === "object") {
-                const v2 = manifestPayload as V2Manifest;
-
-                if (v2.language !== this.globalState.language) {
-                    Utilities.SwitchLanguage(v2.language, this.globalState, true);
-                }
-
-                // In the case we're loading from a #local revision id,
-                // The execution flow reaches this block before MonacoManager has been instantiated
-                // And the observable attached. Instead of refactoring the instantiation flow
-                // We can handle this one-off case here
-                const hasHydrationObserver = await this._waitForHydrationObserverAsync();
-                if (!hasHydrationObserver) {
-                    return;
-                }
-                this.globalState.onV2HydrateRequiredObservable.notifyObservers({
-                    v: ManifestVersion,
-                    files: v2.files,
-                    entry: v2.entry || (v2.language === "JS" ? "index.js" : "index.ts"),
-                    imports: v2.imports || {},
-                    language: v2.language,
-                });
-
-                this.globalState.loadingCodeInProgress = false;
-                this.globalState.onMetadataUpdatedObservable.notifyObservers();
-
-                return;
-            }
-        } catch (e: any) {
-            Logger.Warn("Loading legacy snippet");
+        // A #local revision can be read before MonacoManager subscribes.
+        if (!(await this._waitForHydrationObserverAsync(generation)) || generation !== this.globalState.documentGeneration) {
+            return;
         }
 
-        const guessed = this._guessLanguageFromCode(code); // "TS" | "JS"
-        if (guessed !== this.globalState.language) {
-            Utilities.SwitchLanguage(guessed, this.globalState, true);
-        }
-        // In this case we are loading a v1 playground snippet
-        // And in all likelihood it didn't include export statements
-        // Since that would not have run in the old playground
-        // So we append to the end of the file to satisfy our module-based runner
-        const fileName = guessed === "TS" ? "index.ts" : "index.js";
-        code += `\nexport default ${guessed === "TS" ? "Playground" : (this._jsFunctions.find((fn) => code.includes(fn)) ?? "createScene")}\n`;
-        if (guessed === "JS" && code.includes("createEngine")) {
-            code += `\nexport { createEngine }\n`;
-        }
-        queueMicrotask(() => {
-            this.globalState.onV2HydrateRequiredObservable.notifyObservers({
-                v: ManifestVersion,
-                files: { [fileName]: code },
-                entry: fileName,
-                imports: {},
-                language: guessed,
-            });
+        const manifest = result.isMultiFile ? result.manifest : null;
+        const language = manifest?.language ?? result.language;
+        const fileName = language === "TS" ? "index.ts" : "index.js";
+        this.globalState.onV2HydrateRequiredObservable.notifyObservers({
+            v: ManifestVersion,
+            files: manifest?.files ?? { [fileName]: result.files[fileName] ?? result.code },
+            entry: manifest?.entry || fileName,
+            imports: manifest?.imports ?? {},
+            language,
         });
 
         this.globalState.loadingCodeInProgress = false;
         this.globalState.onMetadataUpdatedObservable.notifyObservers();
     }
 
+    /**
+     * Processes a raw JSON payload string (from local storage or file).
+     * Parses via the snippet loader and delegates to _processPlaygroundResultAsync.
+     * @param data - The raw JSON string to parse
+     * @param suppressEngineSwitchDialog - Whether to suppress the engine switch dialog
+     */
+    private _processJsonPayloadFromString(data: string, suppressEngineSwitchDialog = false) {
+        const generation = this.globalState.documentGeneration;
+        // eslint-disable-next-line github/no-then
+        void this._processJsonPayloadFromStringAsync(data, generation, suppressEngineSwitchDialog).catch((error) => {
+            if (generation !== this.globalState.documentGeneration) {
+                return;
+            }
+            if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+                this._showUnsupportedDocument();
+                return;
+            }
+            const message = error instanceof Error ? error.message : "Failed to process the playground snippet.";
+            this._notifyLoadFailure(message);
+        });
+    }
+
+    private async _processJsonPayloadFromStringAsync(data: string, generation: number, suppressEngineSwitchDialog: boolean) {
+        const snippetId = this.globalState.currentSnippetToken ? `${this.globalState.currentSnippetToken}#${this.globalState.currentSnippetRevision || "0"}` : "local#0";
+        const result = await this._parsePlaygroundPayloadAsync(data, snippetId);
+        if (generation === this.globalState.documentGeneration) {
+            await this._processPlaygroundResultAsync(result, generation, suppressEngineSwitchDialog);
+        }
+    }
+
+    private async _parsePlaygroundPayloadAsync(data: string, snippetId: string) {
+        const response = JSON.parse(data) as ISnippetServerResponse;
+        const result = await ParseSnippetResponse(response, snippetId, { moduleFormat: "esm" });
+        if (result.type !== "playground") {
+            throw new Error(`Expected a playground snippet but got "${result.type}".`);
+        }
+        return result;
+    }
+
     private _loadPlayground(id: string, suppressEngineSwitchDialog = false) {
+        const generation = ++this.globalState.documentGeneration;
         this.globalState.loadingCodeInProgress = true;
+        this.globalState.setUnsupportedPlaygroundDocument(null);
         try {
             if (id[0] === "#") {
                 id = id.substring(1);
             }
 
-            this.globalState.currentSnippetToken = id.split("#")[0];
-            this.globalState.currentSnippetRevision = id.split("#")[1] ?? "0";
-            if (!id.split("#")[1]) {
+            const [token, revision = "0"] = id.split("#");
+            if (!id.includes("#") || !revision) {
                 id += "#0";
             }
-            if (this.globalState.currentSnippetRevision === "local") {
+            if (revision === "local") {
+                this.globalState.currentSnippetToken = token;
+                this.globalState.currentSnippetRevision = revision;
                 const localRevision = ReadLastLocal(this.globalState);
                 if (localRevision) {
-                    this._processJsonPayload(localRevision, suppressEngineSwitchDialog);
+                    this._processJsonPayloadFromString(localRevision, suppressEngineSwitchDialog);
                     return;
                 }
             }
 
-            const xmlHttp = new XMLHttpRequest();
-            xmlHttp.timeout = PlaygroundLoadTimeoutMs;
-            xmlHttp.onload = () => {
-                if (xmlHttp.status === 200) {
-                    this._processJsonPayload(xmlHttp.responseText, suppressEngineSwitchDialog);
+            // Use the snippet loader to fetch and parse the snippet
+            // eslint-disable-next-line github/no-then
+            void this._fetchAndProcessSnippetAsync(id, revision, generation, suppressEngineSwitchDialog).catch((error) => {
+                if (generation !== this.globalState.documentGeneration) {
                     return;
                 }
-
-                this._notifyLoadFailure(`Failed to load playground ${id} (HTTP ${xmlHttp.status}).`);
-            };
-            xmlHttp.onerror = () => {
-                this._notifyLoadFailure(`Failed to load playground ${id} due to a network error.`);
-            };
-            xmlHttp.ontimeout = () => {
-                this._notifyLoadFailure(`Timed out while loading playground ${id}.`);
-            };
-            xmlHttp.onabort = () => {
-                this._notifyLoadFailure(`Loading playground ${id} was aborted.`);
-            };
-
-            // defensive-handling a safari issue
-            id.replace(/%23/g, "#");
-
-            xmlHttp.open("GET", this.globalState.SnippetServerUrl + "/" + id.replace(/#/g, "/"));
-            xmlHttp.send();
+                if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+                    this._showUnsupportedDocument();
+                    return;
+                }
+                this.globalState.currentSnippetToken = token;
+                this.globalState.currentSnippetRevision = revision;
+                const message = error instanceof Error ? error.message : `Failed to load playground ${id}.`;
+                this._notifyLoadFailure(message);
+            });
         } catch (error) {
             const message = error instanceof Error ? error.message : `Failed to start loading playground ${id}.`;
             this._notifyLoadFailure(message);
         }
     }
-    private _guessLanguageFromCode(code: string): "TS" | "JS" {
-        if (code.includes("class Playground")) {
-            return "TS";
-        }
-        if (this._jsFunctions.some((fn) => code.includes(fn))) {
-            return "JS";
-        }
-        if (!code) {
-            return this.globalState.language as "TS" | "JS";
-        }
 
-        // Strong TS signals
-        const tsSignals = [
-            /\binterface\s+[A-Za-z_]\w*/m, // interface Foo
-            /\benum\s+[A-Za-z_]\w*/m, // enum X
-            /\btype\s+[A-Za-z_]\w*\s*=/m, // type T = ...
-            /\bimplements\s+[A-Za-z_]/m, // class C implements X
-            /\breadonly\b/m, // readonly
-            /\bpublic\b|\bprivate\b|\bprotected\b/m, // visibility modifiers
-            /\babstract\s+class\b/m, // abstract class
-            /\bas\s+const\b/m, // as const
-            /\bimport\s+type\s+/m, // import type { X }
-        ];
-
-        const hasTypeAnn = /[:]\s*[A-Za-z_$][\w$.<>,\s?\\[\]|&]*\b(?![:=])/m.test(code);
-
-        if (tsSignals.some((r) => r.test(code)) || hasTypeAnn) {
-            return "TS";
+    private async _fetchAndProcessSnippetAsync(id: string, revision: string, generation: number, suppressEngineSwitchDialog: boolean) {
+        const serverResponse = await FetchSnippet(id, this.globalState.SnippetServerUrl);
+        if (generation !== this.globalState.documentGeneration) {
+            return;
+        }
+        const result = await ParseSnippetResponse(serverResponse, id, { moduleFormat: "esm" });
+        if (generation !== this.globalState.documentGeneration) {
+            return;
         }
 
-        return "JS";
+        if (result.type !== "playground") {
+            throw new Error(`Expected a playground snippet but got "${result.type}".`);
+        }
+
+        // A remote ID is not a save target until it is known to be a legacy snippet.
+        this.globalState.currentSnippetToken = id.split("#")[0];
+        this.globalState.currentSnippetRevision = revision;
+        await this._processPlaygroundResultAsync(result, generation, suppressEngineSwitchDialog);
     }
 }

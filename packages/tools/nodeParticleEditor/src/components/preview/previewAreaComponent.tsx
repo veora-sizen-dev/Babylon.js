@@ -1,7 +1,7 @@
 import * as React from "react";
-import type { GlobalState } from "../../globalState";
-import type { Observer } from "core/Misc/observable";
-import type { Nullable } from "core/types";
+import { type GlobalState } from "../../globalState";
+import { type Observer } from "core/Misc/observable";
+import { type Nullable } from "core/types";
 
 interface IPreviewAreaComponentProps {
     globalState: GlobalState;
@@ -30,10 +30,10 @@ export class PreviewAreaComponent extends React.Component<IPreviewAreaComponentP
 
         props.globalState.updateState = (left: string, right: string) => {
             if (this._leftRef.current) {
-                this._leftRef.current.innerHTML = left;
+                this._leftRef.current.textContent = left;
             }
             if (this._rightRef.current) {
-                this._rightRef.current.innerHTML = right;
+                this._rightRef.current.textContent = right;
             }
         };
     }

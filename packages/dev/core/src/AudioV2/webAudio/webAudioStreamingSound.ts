@@ -1,10 +1,9 @@
 import { Logger } from "../../Misc/logger";
-import { Tools } from "../../Misc/tools";
-import type { Nullable } from "../../types";
-import type { AbstractAudioNode } from "../abstractAudio/abstractAudioNode";
+import { Tools } from "../../Misc/tools.pure";
+import { type Nullable } from "../../types";
+import { type AbstractAudioNode } from "../abstractAudio/abstractAudioNode";
 import type {} from "../abstractAudio/abstractSound";
-import type { IStreamingSoundOptions, IStreamingSoundPlayOptions, IStreamingSoundStoredOptions } from "../abstractAudio/streamingSound";
-import { StreamingSound } from "../abstractAudio/streamingSound";
+import { type IStreamingSoundOptions, type IStreamingSoundPlayOptions, type IStreamingSoundStoredOptions, StreamingSound } from "../abstractAudio/streamingSound";
 import { _StreamingSoundInstance } from "../abstractAudio/streamingSoundInstance";
 import { _HasSpatialAudioOptions, type AbstractSpatialAudio } from "../abstractAudio/subProperties/abstractSpatialAudio";
 import { _StereoAudio } from "../abstractAudio/subProperties/stereoAudio";
@@ -13,8 +12,8 @@ import { WebRequest } from "../../Misc/webRequest";
 import { SoundState } from "../soundState";
 import { _WebAudioBusAndSoundSubGraph } from "./subNodes/webAudioBusAndSoundSubGraph";
 import { _SpatialWebAudio } from "./subProperties/spatialWebAudio";
-import type { _WebAudioEngine } from "./webAudioEngine";
-import type { IWebAudioInNode, IWebAudioOutNode, IWebAudioSuperNode } from "./webAudioNode";
+import { type _WebAudioEngine } from "./webAudioEngine";
+import { type IWebAudioInNode, type IWebAudioOutNode, type IWebAudioSuperNode } from "./webAudioNode";
 
 type StreamingSoundSourceType = HTMLMediaElement | string | string[];
 
@@ -224,6 +223,10 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
             this._state = SoundState.Stopped;
         }
 
+        // Seeking sets an absolute position that is fully described by `startOffset`, so any playback time accumulated
+        // across previous pause/resume cycles must be cleared. Otherwise the stale value leaks into the `currentTime`
+        // getter and the next `pause()` calculation, offsetting them by the total paused duration.
+        this._enginePauseTime = 0;
         this._options.startOffset = value;
 
         if (restart) {
@@ -235,6 +238,12 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
 
     public get _outNode(): Nullable<AudioNode> {
         return this._volumeNode;
+    }
+
+    /** @internal */
+    public set loop(value: boolean) {
+        this._options.loop = value;
+        this._mediaElement.loop = value;
     }
 
     /** @internal */
@@ -291,7 +300,10 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
             this._mediaElement.currentTime = startOffset;
         }
 
-        this._volumeNode.gain.value = options.volume ?? 1;
+        // Only override the volume when explicitly provided so resuming a paused instance keeps its current volume.
+        if (options.volume !== undefined) {
+            this._volumeNode.gain.value = options.volume;
+        }
 
         this._play();
     }
@@ -309,11 +321,11 @@ class _WebAudioStreamingSoundInstance extends _StreamingSoundInstance implements
     }
 
     /** @internal */
-    public resume(): void {
+    public resume(options: Partial<IStreamingSoundPlayOptions> = {}): void {
         if (this._state === SoundState.Paused) {
-            this.play();
+            this.play(options);
         } else if (this._currentTimeChangedWhilePaused) {
-            this.play();
+            this.play(options);
         }
     }
 

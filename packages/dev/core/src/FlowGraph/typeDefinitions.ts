@@ -1,6 +1,6 @@
-import type { IAnimatable } from "core/Animations/animatable.interface";
-import type { Animation } from "core/Animations/animation";
-import type { FlowGraphConnectionType } from "./flowGraphConnection";
+import { type IAnimatable } from "core/Animations/animatable.interface";
+import { type Animation } from "core/Animations/animation";
+import { type FlowGraphConnectionType } from "./flowGraphConnection";
 
 /**
  * Interpolation generator
@@ -53,7 +53,7 @@ export interface IObjectAccessor<GLTFTargetType = any, BabylonTargetType = any, 
     /**
      * @deprecated Use get instead
      */
-    getPropertyName?: Array<(target: GLTFTargetType) => string>;
+    getPropertyName?: Array<(target: GLTFTargetType, index?: number) => string>;
     /**
      * Set a new value to the property.
      * @param newValue the new value to set
@@ -77,9 +77,18 @@ export interface ISerializedFlowGraphContext {
      */
     uniqueId: string;
     /**
+     * An optional user-facing name for the context
+     */
+    name?: string;
+    /**
      * User variables
      */
     _userVariables: { [key: string]: any };
+    /**
+     * Optional type annotations for user variables.
+     * Keys are variable names; values are type name strings.
+     */
+    _variableTypes?: { [key: string]: string };
     /**
      * Values of the connection points
      */
@@ -116,6 +125,15 @@ export interface ISerializedFlowGraphConnection {
      * The id of the connection that this is connected to
      */
     connectedPointIds: string[];
+    /**
+     * Optional host-format metadata associated with this connection.
+     */
+    metadata?: any;
+    /**
+     * The serialized default value of a data connection (set by the user for
+     * unconnected inputs).  Only present on data connections.
+     */
+    defaultValue?: any;
 }
 
 /**
@@ -165,6 +183,18 @@ export interface ISerializedFlowGraphBlock {
  */
 export interface ISerializedFlowGraph {
     /**
+     * Optional human-readable name for the graph
+     */
+    name?: string;
+    /**
+     * Optional unique identifier for the graph
+     */
+    uniqueId?: string;
+    /**
+     * Optional host-format metadata associated with the graph.
+     */
+    metadata?: any;
+    /**
      * Contexts belonging to the flow graph
      */
     executionContexts: ISerializedFlowGraphContext[];
@@ -177,4 +207,31 @@ export interface ISerializedFlowGraph {
      * Is the flow graph in RHS mode?
      */
     rightHanded?: boolean;
+    /**
+     * Optional scene-reference provenance used to disambiguate duplicate nodes.
+     */
+    referenceProvenance?: SerializedFlowGraphReferenceProvenance;
 }
+
+/**
+ * Describes the authored identity of a serialized scene-node reference.
+ */
+export interface ISerializedFlowGraphReferenceLocation {
+    /** Node id at serialization time. */
+    id: string;
+    /** Node name at serialization time. */
+    name: string;
+    /** Babylon class name. */
+    className: string;
+    /** Zero-based occurrence among same-class nodes with the same id. */
+    idIndex: number;
+    /** Zero-based occurrence among same-class nodes with the same name. */
+    nameIndex: number;
+    /** Scene identifier when the reference was captured. */
+    sceneUid?: string;
+}
+
+/**
+ * Maps serialized node unique ids to their authored scene identity.
+ */
+export type SerializedFlowGraphReferenceProvenance = Array<[number, ISerializedFlowGraphReferenceLocation]>;

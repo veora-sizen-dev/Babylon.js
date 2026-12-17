@@ -1,20 +1,20 @@
 /* eslint-disable @typescript-eslint/naming-convention */
-import type { Nullable } from "../types";
+import { type Nullable } from "../types";
 import { Material } from "./material";
 import { serialize, expandToProperty, serializeAsTexture } from "../Misc/decorators";
 import { MaterialFlags } from "./materialFlags";
-import type { BaseTexture } from "./Textures/baseTexture";
-import type { UniformBuffer } from "./uniformBuffer";
-import type { IAnimatable } from "../Animations/animatable.interface";
+import { type BaseTexture } from "./Textures/baseTexture";
+import { type UniformBuffer } from "./uniformBuffer";
+import { type IAnimatable } from "../Animations/animatable.interface";
 import { MaterialDefines } from "./materialDefines";
-import { MaterialPluginBase } from "./materialPluginBase";
+import { MaterialPluginBase } from "./materialPluginBase.pure";
 import { Constants } from "../Engines/constants";
 
-import type { Scene } from "../scene";
-import type { StandardMaterial } from "./standardMaterial";
-import type { PBRBaseMaterial } from "./PBR/pbrBaseMaterial";
+import { type Scene } from "../scene";
+import { type StandardMaterial } from "./standardMaterial";
+import { type PBRBaseMaterial } from "./PBR/pbrBaseMaterial";
 import { BindTextureMatrix, PrepareDefinesForMergedUV } from "./materialHelper.functions";
-import type { AbstractEngine } from "core/Engines/abstractEngine";
+import { type AbstractEngine } from "core/Engines/abstractEngine";
 
 /**
  * @internal
@@ -40,7 +40,7 @@ export class DetailMapConfiguration extends MaterialPluginBase {
      */
     @serializeAsTexture("detailTexture")
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public texture: Nullable<BaseTexture>;
+    public accessor texture: Nullable<BaseTexture>;
 
     /**
      * Defines how strongly the detail diffuse/albedo channel is blended with the regular diffuse/albedo texture
@@ -69,7 +69,7 @@ export class DetailMapConfiguration extends MaterialPluginBase {
      */
     @serialize()
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public normalBlendMethod: number;
+    public accessor normalBlendMethod: number;
 
     private _isEnabled = false;
     /**
@@ -77,7 +77,7 @@ export class DetailMapConfiguration extends MaterialPluginBase {
      */
     @serialize()
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public isEnabled = false;
+    public accessor isEnabled = false;
 
     /** @internal */
     private _internalMarkAllSubMeshesAsTexturesDirty: () => void;
@@ -98,10 +98,18 @@ export class DetailMapConfiguration extends MaterialPluginBase {
 
     constructor(material: PBRBaseMaterial | StandardMaterial, addToPluginList = true) {
         super(material, "DetailMap", 140, new MaterialDetailMapDefines(), addToPluginList);
+        this._bindsMaterialValuesOnly = true;
 
         this._internalMarkAllSubMeshesAsTexturesDirty = material._dirtyCallbacks[Constants.MATERIAL_TextureDirtyFlag];
     }
 
+    /**
+     * Checks whether the detail map textures are ready for the sub mesh.
+     * @param defines defines the material defines to inspect
+     * @param scene defines the scene to use for readiness checks
+     * @param engine defines the engine to use for readiness checks
+     * @returns true if the detail map is ready
+     */
     public override isReadyForSubMesh(defines: MaterialDetailMapDefines, scene: Scene, engine: AbstractEngine): boolean {
         if (!this._isEnabled) {
             return true;
@@ -119,6 +127,11 @@ export class DetailMapConfiguration extends MaterialPluginBase {
         return true;
     }
 
+    /**
+     * Updates the material defines for the detail map.
+     * @param defines defines the material defines to update
+     * @param scene defines the scene to use for texture checks
+     */
     public override prepareDefines(defines: MaterialDetailMapDefines, scene: Scene): void {
         if (this._isEnabled) {
             defines.DETAIL_NORMALBLENDMETHOD = this._normalBlendMethod;
@@ -138,6 +151,11 @@ export class DetailMapConfiguration extends MaterialPluginBase {
         }
     }
 
+    /**
+     * Binds the detail map data for a sub mesh.
+     * @param uniformBuffer defines the uniform buffer to update
+     * @param scene defines the scene to use for texture binding
+     */
     public override bindForSubMesh(uniformBuffer: UniformBuffer, scene: Scene): void {
         if (!this._isEnabled) {
             return;
@@ -160,6 +178,11 @@ export class DetailMapConfiguration extends MaterialPluginBase {
         }
     }
 
+    /**
+     * Checks whether the detail map uses a texture.
+     * @param texture defines the texture to check
+     * @returns true if the texture is used by the detail map
+     */
     public override hasTexture(texture: BaseTexture): boolean {
         if (this._texture === texture) {
             return true;
@@ -168,18 +191,30 @@ export class DetailMapConfiguration extends MaterialPluginBase {
         return false;
     }
 
+    /**
+     * Adds the active detail map textures.
+     * @param activeTextures defines the list of active textures to update
+     */
     public override getActiveTextures(activeTextures: BaseTexture[]): void {
         if (this._texture) {
             activeTextures.push(this._texture);
         }
     }
 
+    /**
+     * Adds the animatable detail map textures.
+     * @param animatables defines the list of animatables to update
+     */
     public override getAnimatables(animatables: IAnimatable[]): void {
         if (this._texture && this._texture.animations && this._texture.animations.length > 0) {
             animatables.push(this._texture);
         }
     }
 
+    /**
+     * Disposes the detail map textures.
+     * @param forceDisposeTextures defines whether to dispose the textures
+     */
     public override dispose(forceDisposeTextures?: boolean): void {
         if (forceDisposeTextures) {
             this._texture?.dispose();
@@ -190,6 +225,10 @@ export class DetailMapConfiguration extends MaterialPluginBase {
         return "DetailMapConfiguration";
     }
 
+    /**
+     * Adds the detail map sampler names.
+     * @param samplers defines the list of sampler names to update
+     */
     public override getSamplers(samplers: string[]): void {
         samplers.push("detailSampler");
     }

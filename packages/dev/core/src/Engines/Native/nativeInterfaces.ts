@@ -1,11 +1,11 @@
 /* eslint-disable @typescript-eslint/naming-convention */
-import type { DeviceType } from "../../DeviceInput/InputDevices/deviceEnums";
-import type { IDeviceInputSystem } from "../../DeviceInput/inputInterfaces";
-import type { InternalTexture } from "../../Materials/Textures/internalTexture";
-import type { Nullable } from "../../types";
-import type { ICanvas, IImage, IPath2D } from "../ICanvas";
-import type { NativeData, NativeDataStream } from "./nativeDataStream";
-import type { Matrix } from "../../Maths/math.vector";
+import { type DeviceType } from "../../DeviceInput/InputDevices/deviceEnums";
+import { type IDeviceInputSystem } from "../../DeviceInput/inputInterfaces";
+import { type InternalTexture } from "../../Materials/Textures/internalTexture";
+import { type Nullable } from "../../types";
+import { type ICanvas, type IImage, type IPath2D } from "../ICanvas";
+import { type NativeData, type NativeDataStream } from "./nativeDataStream";
+import { type Matrix } from "../../Maths/math.vector";
 
 export type NativeTexture = NativeData;
 export type NativeFramebuffer = NativeData;
@@ -21,10 +21,42 @@ export type NativeFrameStats = {
 
 /** @internal */
 export interface INativeEngine {
+    /**
+     * True when the runtime expands line-loop and triangle-fan draws, which modern rendering APIs lack.
+     */
+    readonly supportsPrimitiveModeExpansion?: boolean;
+
+    /**
+     * True when the runtime can create multisampled render targets that also request a mip chain
+     * (BabylonNative#1714).
+     */
+    readonly supportsMultisampledMipmaps?: boolean;
+
+    /**
+     * True when the runtime can copy a canvas into a dynamic texture with a mip chain and
+     * premultiplied-alpha option (`Canvas.getCanvasTexture(premulAlpha, generateMipMaps, invertY)`).
+     */
+    readonly supportsDynamicTextureMipMaps?: boolean;
+
+    /**
+     * True when the runtime runs on a mobile platform (Android or iOS/iPadOS). Native runtimes
+     * have no `navigator.userAgent`, so this feeds `hostInformation.isMobile`.
+     */
+    readonly isMobile?: boolean;
+
     dispose(): void;
 
     requestAnimationFrame(callback: () => void): void;
-    setDeviceLostCallback(callback: () => void): void;
+    /**
+     * Registers a callback fired after bgfx is (re)initialized on the graphics device, i.e. the
+     * device-restored edge. Preferred name; see BabylonNative #1722.
+     */
+    setRenderResetCallback?(callback: () => void): void;
+    /**
+     * @deprecated Use {@link setRenderResetCallback}. Kept for compatibility with older
+     * BabylonNative builds; despite the name, this fires on device restore, not loss.
+     */
+    setDeviceLostCallback?(callback: () => void): void;
 
     createVertexArray(): NativeData;
 
@@ -45,16 +77,41 @@ export interface INativeEngine {
         instanceDivisor: number
     ): void;
     updateDynamicVertexBuffer(vertexBuffer: NativeData, dataBuffer: ArrayBufferLike, dataByteOffset: number, dataByteLength: number, vertexByteOffset?: number): void;
+    readTransformFeedbackBuffer?(vertexBuffer: NativeData, dataBuffer: ArrayBufferLike, dataByteOffset: number, dataByteLength: number): void;
 
-    createProgram(vertexShader: string, fragmentShader: string): NativeProgram;
-    createProgramAsync(vertexShader: string, fragmentShader: string, onSuccess: () => void, onError: (error: Error) => void): NativeProgram;
+    createProgram(vertexShader: string, fragmentShader: string, transformFeedbackVaryings?: string[]): NativeProgram;
+    createProgramAsync(vertexShader: string, fragmentShader: string, onSuccess: () => void, onError: (error: Error) => void, transformFeedbackVaryings?: string[]): NativeProgram;
     getUniforms(shaderProgram: NativeProgram, uniformsNames: string[]): WebGLUniformLocation[];
     getAttributes(shaderProgram: NativeProgram, attributeNames: string[]): number[];
 
     createTexture(): NativeTexture;
-    initializeTexture(texture: NativeTexture, width: number, height: number, hasMips: boolean, format: number, renderTarget: boolean, srgb: boolean, samples: number): void;
+    initializeTexture(
+        texture: NativeTexture,
+        width: number,
+        height: number,
+        hasMips: boolean,
+        format: number,
+        renderTarget: boolean,
+        srgb: boolean,
+        samples: number,
+        isCube?: boolean,
+        numLayers?: number,
+        is3D?: boolean
+    ): void;
     loadTexture(texture: NativeTexture, data: ArrayBufferView, generateMips: boolean, invertY: boolean, srgb: boolean, onSuccess: () => void, onError: () => void): void;
-    loadRawTexture(texture: NativeTexture, data: ArrayBufferView, width: number, height: number, format: number, generateMips: boolean, invertY: boolean): void;
+    loadRawTexture(texture: NativeTexture, data: ArrayBufferView, width: number, height: number, format: number, generateMips: boolean, invertY: boolean, srgb: boolean): void;
+    updateTextureData?(
+        texture: NativeTexture,
+        data: ArrayBufferView,
+        xOffset: number,
+        yOffset: number,
+        width: number,
+        height: number,
+        faceIndex: number,
+        lod: number,
+        invertY: boolean,
+        generateMipMaps?: boolean
+    ): void;
     loadRawTexture2DArray(
         texture: NativeTexture,
         data: Nullable<ArrayBufferView>,
@@ -65,10 +122,34 @@ export interface INativeEngine {
         generateMipMaps: boolean,
         invertY: boolean
     ): void;
-    loadCubeTexture(texture: NativeTexture, data: Array<ArrayBufferView>, generateMips: boolean, invertY: boolean, srgb: boolean, onSuccess: () => void, onError: () => void): void;
+    loadRawTexture3D(
+        texture: NativeTexture,
+        data: Nullable<ArrayBufferView>,
+        width: number,
+        height: number,
+        depth: number,
+        format: number,
+        generateMipMaps: boolean,
+        invertY: boolean
+    ): void;
+    loadCubeTexture(
+        texture: NativeTexture,
+        data: Array<ArrayBufferView>,
+        generateMips: boolean,
+        invertY: boolean,
+        srgb: boolean,
+        onSuccess: (sphericalPolynomial?: ArrayLike<number>) => void,
+        onError: () => void
+    ): void;
     loadCubeTextureWithMips(texture: NativeTexture, data: Array<Array<ArrayBufferView>>, invertY: boolean, srgb: boolean, onSuccess: () => void, onError: () => void): void;
     getTextureWidth(texture: NativeTexture): number;
     getTextureHeight(texture: NativeTexture): number;
+    getTextureLayerCount?(texture: NativeTexture): number;
+    /**
+     * Sets hardware depth-compare sampling on a depth texture (PCF/PCSS shadow maps).
+     * comparisonFunction is a Babylon/GL compare enum (Constants.LESS etc.); 0 disables compare mode.
+     */
+    setTextureComparisonFunction?(texture: NativeTexture, comparisonFunction: number): void;
     deleteTexture(texture: NativeTexture): void;
     readTexture(
         texture: NativeTexture,
@@ -79,8 +160,12 @@ export interface INativeEngine {
         height: number,
         buffer: Nullable<ArrayBuffer>,
         bufferOffset: number,
-        bufferLength: number
+        bufferLength: number,
+        faceIndex: number
     ): Promise<ArrayBuffer>;
+
+    /** Optional float-preserving readback; readTexture retains its RGBA8 contract. */
+    readTexture2?: INativeEngine["readTexture"];
 
     createImageBitmap(data: ArrayBuffer | IImage): ImageBitmap;
     resizeImageBitmap(image: ImageBitmap, bufferWidth: number, bufferHeight: number): Uint8Array;
@@ -91,7 +176,31 @@ export interface INativeEngine {
         height: number,
         generateStencilBuffer: boolean,
         generateDepthBuffer: boolean,
-        samples: number
+        samples: number,
+        layer?: number,
+        mip?: number,
+        autoGenerateMips?: boolean
+    ): NativeFramebuffer;
+
+    /**
+     * Moves a framebuffer's generated depth/stencil into a texture without rebuilding the framebuffer, so it can be
+     * attached elsewhere with its current contents; it cannot be sampled. Layered render targets share one generated
+     * depth allocation across their face/layer framebuffers. Returns false when the framebuffer has no generated
+     * depth/stencil of its own.
+     */
+    shareFrameBufferDepthStencil?(frameBuffer: NativeFramebuffer, texture: NativeTexture): boolean;
+
+    /** Optional: older runtimes only support single-attachment framebuffers. Omitted mip flags retain automatic generation for all color attachments. */
+    createMultiFrameBuffer?(
+        colorTextures: NativeTexture[],
+        width: number,
+        height: number,
+        generateStencilBuffer: boolean,
+        generateDepthBuffer: boolean,
+        samples: number,
+        layers?: number[],
+        explicitDepthTexture?: NativeTexture,
+        autoGenerateMips?: boolean[]
     ): NativeFramebuffer;
 
     getRenderWidth(): number;
@@ -122,6 +231,7 @@ interface INativeEngineConstructor {
 
     readonly CAPS_LIMITS_MAX_TEXTURE_SIZE: number;
     readonly CAPS_LIMITS_MAX_TEXTURE_LAYERS: number;
+    readonly CAPS_INTEGER_COLOR_ATTACHMENTS?: boolean;
 
     readonly TEXTURE_NEAREST_NEAREST: number;
     readonly TEXTURE_LINEAR_LINEAR: number;
@@ -261,10 +371,20 @@ interface INativeEngineConstructor {
     readonly ALPHA_MULTIPLY: number;
     readonly ALPHA_MAXIMIZED: number;
     readonly ALPHA_ONEONE: number;
+    readonly ALPHA_ONEONE_ONEONE?: number;
+    readonly ALPHA_LAYER_ACCUMULATE?: number;
     readonly ALPHA_PREMULTIPLIED: number;
     readonly ALPHA_PREMULTIPLIED_PORTERDUFF: number;
     readonly ALPHA_INTERPOLATE: number;
     readonly ALPHA_SCREENMODE: number;
+    readonly ALPHA_REPLACE_COLOR?: number;
+
+    readonly ALPHA_EQUATION_ADD?: number;
+    readonly ALPHA_EQUATION_SUBTRACT?: number;
+    readonly ALPHA_EQUATION_REVERSE_SUBTRACT?: number;
+    readonly ALPHA_EQUATION_MAX?: number;
+    readonly ALPHA_EQUATION_MIN?: number;
+    readonly ALPHA_EQUATION_DARKEN?: number;
 
     readonly STENCIL_TEST_LESS: number;
     readonly STENCIL_TEST_LEQUAL: number;
@@ -325,6 +445,7 @@ interface INativeEngineConstructor {
     readonly COMMAND_SETTEXTURE: NativeData;
     readonly COMMAND_UNSETTEXTURE: NativeData;
     readonly COMMAND_DISCARDALLTEXTURES: NativeData;
+    readonly COMMAND_DELETETEXTURE?: NativeData;
     readonly COMMAND_BINDVERTEXARRAY: NativeData;
     readonly COMMAND_SETSTATE: NativeData;
     readonly COMMAND_DELETEPROGRAM: NativeData;
@@ -334,22 +455,30 @@ interface INativeEngineConstructor {
     readonly COMMAND_SETDEPTHWRITE: NativeData;
     readonly COMMAND_SETCOLORWRITE: NativeData;
     readonly COMMAND_SETBLENDMODE: NativeData;
+    readonly COMMAND_SETBLENDEQUATION?: NativeData;
+    readonly COMMAND_SETALPHATOCOVERAGE?: NativeData;
     readonly COMMAND_SETFLOAT: NativeData;
     readonly COMMAND_SETFLOAT2: NativeData;
     readonly COMMAND_SETFLOAT3: NativeData;
     readonly COMMAND_SETFLOAT4: NativeData;
     readonly COMMAND_BINDFRAMEBUFFER: NativeData;
     readonly COMMAND_UNBINDFRAMEBUFFER: NativeData;
+    readonly COMMAND_GENERATEMIPMAPS?: NativeData;
     readonly COMMAND_DELETEFRAMEBUFFER: NativeData;
     readonly COMMAND_DRAWINDEXED: NativeData;
     readonly COMMAND_DRAWINDEXEDINSTANCED: NativeData;
     readonly COMMAND_DRAW: NativeData;
     readonly COMMAND_DRAWINSTANCED: NativeData;
     readonly COMMAND_CLEAR: NativeData;
+    readonly COMMAND_CLEAR2?: NativeData;
+    /** Flag ORed into the COMMAND_CLEAR2 attachment mask by clearAttachments(). */
+    readonly CLEAR_ATTACHMENTS_OPERATION?: number;
     readonly COMMAND_SETSTENCIL: NativeData;
+    readonly COMMAND_SETSTENCIL2?: NativeData;
     readonly COMMAND_SETVIEWPORT: NativeData;
     readonly COMMAND_SETSCISSOR: NativeData;
     readonly COMMAND_COPYTEXTURE: NativeData;
+    readonly COMMAND_DRAWTRANSFORMFEEDBACK?: NativeData;
 }
 
 /** @internal */
@@ -365,9 +494,23 @@ interface INativeCameraConstructor {
 }
 
 /** @internal */
+export interface INativeCanvas extends ICanvas {
+    /**
+     * Releases the native resources held by the canvas.
+     */
+    dispose(): void;
+
+    /**
+     * True when dispose() keeps the GPU resources alive until already-queued commands that reference them are submitted,
+     * so it is safe to call while a frame is being recorded. Older runtimes release them immediately and leave this undefined.
+     */
+    readonly supportsDeferredDispose?: boolean;
+}
+
+/** @internal */
 interface INativeCanvasConstructor {
-    prototype: ICanvas;
-    new (): ICanvas;
+    prototype: INativeCanvas;
+    new (): INativeCanvas;
 
     loadTTFAsync(fontName: string, buffer: ArrayBuffer): void;
 }
@@ -448,5 +591,57 @@ export interface INative {
     endPerformanceCounter?(counter: unknown): void;
 
     // GaussianSplatting
+    /**
+     * Sorts splats back to front using model-view depth.
+     * @param modelViewMatrix mesh world matrix multiplied by the camera view matrix
+     * @param splatPositions splat centers (stride 4)
+     * @param splatIndex receives the sorted splat indices
+     * @param useRightHandedSystem whether the scene uses a right-handed coordinate system
+     */
     sortSplats?(modelViewMatrix: Matrix, splatPositions: Float32Array, splatIndex: Float32Array, useRightHandedSystem: boolean): void;
+    /**
+     * Writes the active splats to `splatIndex` sorted back to front, like the Gaussian Splatting sort worker.
+     * @param view camera view matrix
+     * @param worldMatrices the mesh world matrix, or one world matrix per part when `partIndices` is set
+     * @param splatPositions splat centers (stride 4)
+     * @param splatIndex receives the sorted active splat indices, padded with `vertexCount`
+     * @param vertexCount number of source splats
+     * @param intervals active source splat ranges as [start0, count0, ...], or null for every splat
+     * @param partIndices part index of each splat for compound meshes, or null
+     * @param useRightHandedSystem whether the scene uses a right-handed coordinate system
+     * @returns false when a part index has no world matrix, leaving `splatIndex` unchanged
+     */
+    sortSplatIndices?(
+        view: Matrix,
+        worldMatrices: ReadonlyArray<Matrix>,
+        splatPositions: Float32Array,
+        splatIndex: Float32Array,
+        vertexCount: number,
+        intervals: Nullable<Uint32Array>,
+        partIndices: Nullable<Uint8Array>,
+        useRightHandedSystem: boolean
+    ): boolean;
+
+    // NativeDraco plugin — synchronous native replacement for the WASM Draco decoder.
+    decodeDracoMesh?(
+        data: Int8Array,
+        attributes?: { [kind: string]: number }
+    ): {
+        indices: Uint16Array | Uint32Array | null;
+        attributes: Array<{ kind: string; data: ArrayBufferView; size: number; byteOffset: number; byteStride: number; normalized: boolean }>;
+        totalVertices: number;
+    };
+
+    // NativeDraco plugin — synchronous native replacement for the WASM Draco encoder.
+    encodeDracoMesh?(
+        attributes: Array<{ kind: string; dracoName: string; size: number; data: ArrayBufferView }>,
+        indices: Uint16Array | Uint32Array | null,
+        options: { method?: string; encodeSpeed?: number; decodeSpeed?: number; quantizationBits?: { [name: string]: number } }
+    ): {
+        data: Int8Array;
+        attributeIds: { [kind: string]: number };
+    };
+
+    // NativeMeshopt plugin — synchronous native replacement for the WASM meshopt decoder.
+    decodeMeshopt?(source: Uint8Array, count: number, stride: number, mode: "ATTRIBUTES" | "TRIANGLES" | "INDICES", filter?: string): Uint8Array;
 }

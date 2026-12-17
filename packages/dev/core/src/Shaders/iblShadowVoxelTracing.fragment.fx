@@ -1,6 +1,6 @@
 precision highp sampler2D;
 precision highp sampler3D;
-#define PI 3.1415927
+#include<helperFunctions>
 varying vec2 vUV;
 
 #define DISABLE_UNIFORMITY_ANALYSIS
@@ -46,7 +46,6 @@ uniform mat4 invViewMtx;
 uniform mat4 wsNormalizationMtx;
 uniform mat4 invVPMtx;
 
-#define PI 3.1415927
 #define GOLD 0.618034
 
 struct AABB3f {
@@ -100,9 +99,17 @@ uint hash(uint i) {
   return i;
 }
 
-float uint2float(uint i) {
-  return uintBitsToFloat(0x3F800000u | (i >> 9u)) - 1.0;
-}
+// Stateless pseudorandom canonical functions from "On generating random numbers, with help of y=[(a+x)sin(bx)]
+// mod 1", W.J.J. Rey, 1998. Used for the per-voxel Russian-roulette transmittance test during ray marching.
+float prngCanonical1d(float co) { return fract(sin(co * 91.3458) * 47453.5453); }
+float prngCanonical2d(vec2 co) { return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5453); }
+float prngCanonical3d(vec3 co) { return prngCanonical2d(co.xy + prngCanonical1d(co.z)); }
+
+// Max occupied leaves a shadow ray roulettes through before treated as unoccluded; bounds cost in
+// soft volumes. Injected by the pipeline (maxVoxelRouletteTests); falls back to 16.
+#ifndef MAX_VOXEL_ROULETTE_TESTS
+#define MAX_VOXEL_ROULETTE_TESTS 16
+#endif
 
 vec3 uv_to_normal(vec2 uv) {
   vec3 N;
@@ -115,11 +122,6 @@ vec3 uv_to_normal(vec2 uv) {
   N.z = sin(theta) * sin(phi);
   N.y = cos(phi);
   return N;
-}
-
-vec2 plasticSequence(const uint rstate) {
-  return vec2(uint2float(rstate * 3242174889u),
-              uint2float(rstate * 2447445414u));
 }
 
 float goldenSequence(const uint rstate) {
@@ -144,10 +146,10 @@ int stack[24];                           // Swapped dimension
 #define POP() stack[--stackLevel]        // perf improvement
 
 #ifdef VOXEL_MARCH_DIAGNOSTIC_INFO_OPTION
-bool anyHitVoxels(const Ray ray_vs,
+bool anyHitVoxels(const Ray ray_vs, const vec3 rouletteSeed,
                   out VoxelMarchDiagnosticInfo voxel_march_diagnostic_info) {
 #else
-bool anyHitVoxels(const Ray ray_vs) {
+bool anyHitVoxels(const Ray ray_vs, const vec3 rouletteSeed) {
 #endif
 
   vec3 invD = ray_vs.dir_rcp;
@@ -158,6 +160,7 @@ bool anyHitVoxels(const Ray ray_vs) {
   vec3 t0 = -O * invD, t1 = (vec3(1.0) - O) * invD;
   int maxLod = int(highestMipLevel);
   int stackLevel = 0;
+  int leafTests = 0;
 #if VOXEL_MARCH_DIAGNOSTIC_INFO_OPTION
   uint steps = 0u;
 #endif
@@ -169,11 +172,32 @@ bool anyHitVoxels(const Ray ray_vs) {
         ivec4(elem & 0xFF, elem >> 8 & 0xFF, elem >> 16 & 0xFF, elem >> 24);
 
     if (Coords.w == 0) {
+      // Leaf voxel; mip 0 holds its opacity. Russian-roulette: block with probability = opacity, else
+      // keep marching. Averaged over samples/frames this converges to transmittance 1 - prod(1-alpha_i).
+      float cellOpacity = texelFetch(voxelGridSampler, Coords.xyz, 0).x;
+      // Fully opaque cells always block: fast path, skip the PRNG.
+      if (cellOpacity >= 1.0) {
 #if VOXEL_MARCH_DIAGNOSTIC_INFO_OPTION
-      voxel_march_diagnostic_info.heat = float(steps) / 24.0;
-      //   voxel_march_diagnostic_info.voxel_intersect_coords = node_coords;
+        voxel_march_diagnostic_info.heat = float(steps) / 24.0;
 #endif
-      return true;
+        return true;
+      }
+      // Cap the translucent tests at MAX_VOXEL_ROULETTE_TESTS; on exhaustion the ray passes.
+      if (leafTests >= MAX_VOXEL_ROULETTE_TESTS) {
+#if VOXEL_MARCH_DIAGNOSTIC_INFO_OPTION
+        voxel_march_diagnostic_info.heat = float(steps) / 24.0;
+#endif
+        return false;
+      }
+      leafTests++;
+      if (cellOpacity >= prngCanonical3d(vec3(Coords.xyz) + rouletteSeed)) {
+#if VOXEL_MARCH_DIAGNOSTIC_INFO_OPTION
+        voxel_march_diagnostic_info.heat = float(steps) / 24.0;
+        //   voxel_march_diagnostic_info.voxel_intersect_coords = node_coords;
+#endif
+        return true;
+      }
+      continue;
     }
 
 #if VOXEL_MARCH_DIAGNOSTIC_INFO_OPTION
@@ -359,10 +383,13 @@ float voxelShadow(vec3 wsOrigin, vec3 wsDirection, vec3 wsNormal,
   ray_vs.t_min = max(ray_vs.t_min, near);
   ray_vs.t_max = min(ray_vs.t_max, far);
 
+  // Per-sample roulette seed; DitherNoise varies per pixel/frame/direction.
+  vec3 rouletteSeed = vec3(DitherNoise, DitherNoise.x + DitherNoise.y) * 17.0;
+
 #if VOXEL_MARCH_DIAGNOSTIC_INFO_OPTION
-  return anyHitVoxels(ray_vs, voxel_march_diagnostic_info) ? 1.0f : 0.0f;
+  return anyHitVoxels(ray_vs, rouletteSeed, voxel_march_diagnostic_info) ? 1.0f : 0.0f;
 #else
-  return anyHitVoxels(ray_vs) ? 1.0f : 0.0f;
+  return anyHitVoxels(ray_vs, rouletteSeed) ? 1.0f : 0.0f;
 #endif
 }
 
@@ -378,7 +405,9 @@ void main(void) {
                      uint(currentPixel.x);
 
   vec3 N = texelFetch(worldNormalSampler, currentPixel, 0).xyz;
-  // N = N * vec3(2.0) - vec3(1.0);
+#ifdef WORLD_NORMAL_UNSIGNED
+  N = N * vec3(2.0) - vec3(1.0);
+#endif
   if (length(N) < 0.01) {
     glFragColor = vec4(1.0, 1.0, 0.0, 1.0);
     return;
@@ -474,7 +503,8 @@ void main(void) {
         shadowAccum += (1.0 - opacity * (1.0 - pow(rcos, 8.0)));
         sampleWeight += 1.0;
         // spec shadow
-        vec3 VR = -(viewMtx * vec4(reflect(-L.xyz, N), 0.0)).xyz;
+        // abs() matches the WGSL shader; pow() of a negative base is undefined and returns NaN on some GPUs.
+        vec3 VR = abs((viewMtx * vec4(reflect(-L.xyz, N), 0.0)).xyz);
         specShadowAccum += max(1.0 - (opacity * pow(VR.z, 8.0)), 0.0);
       #endif
     }

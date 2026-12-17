@@ -1,7 +1,8 @@
-import { GetEnvInfo, UploadEnvLevelsAsync, UploadEnvSpherical } from "../../../Misc/environmentTextureTools";
-import type { Nullable } from "../../../types";
-import type { InternalTexture } from "../../../Materials/Textures/internalTexture";
-import type { IInternalTextureLoader } from "./internalTextureLoader";
+import { GetEnvInfo, UploadEnvLevelsAsync, UploadEnvSpherical } from "../../../Misc/environmentTextureTools.pure";
+import { type Nullable } from "../../../types";
+import { type InternalTexture } from "../../../Materials/Textures/internalTexture";
+import { type IInternalTextureLoader } from "./internalTextureLoader";
+import { RegisterBaseTexturePolynomial } from "../baseTexture.polynomial.pure";
 
 /**
  * Implementation of the ENV Texture Loader.
@@ -39,10 +40,16 @@ export class _ENVTextureLoader implements IInternalTextureLoader {
             texture.height = info.width;
 
             try {
+                RegisterBaseTexturePolynomial();
                 UploadEnvSpherical(texture, info);
                 // eslint-disable-next-line github/no-then
                 UploadEnvLevelsAsync(texture, data, info).then(
                     () => {
+                        // Abandoned while the images were decoding (released, or its engine disposed): not loaded, so neither ready nor notified
+                        if (texture._references === 0 || texture.getEngine().isDisposed) {
+                            texture.onLoadedObservable.clear();
+                            return;
+                        }
                         texture.isReady = true;
                         texture.onLoadedObservable.notifyObservers(texture);
                         texture.onLoadedObservable.clear();

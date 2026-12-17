@@ -1,6 +1,6 @@
-import type { ServiceDefinition } from "../../../modularity/serviceDefinition";
-import type { ISelectionService } from "../../selectionService";
-import type { IPropertiesService } from "./propertiesService";
+import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
+import { type ISelectionService, SelectionServiceIdentity } from "../../selectionService";
+import { type IPropertiesService, PropertiesServiceIdentity } from "./propertiesService";
 
 import { AbstractMesh } from "core/Meshes/abstractMesh";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
@@ -18,13 +18,13 @@ import {
 import { GaussianSplattingDisplayProperties } from "../../../components/properties/nodes/gaussianSplattingProperties";
 import { MeshDisplayProperties, MeshGeneralProperties, MeshMorphTargetsProperties } from "../../../components/properties/nodes/meshProperties";
 import { NodeGeneralProperties } from "../../../components/properties/nodes/nodeProperties";
-import { SelectionServiceIdentity } from "../../selectionService";
-import { PropertiesServiceIdentity } from "./propertiesService";
+import { GaussianSplattingDebugController } from "./gaussianSplattingDebugController";
 
 export const NodePropertiesServiceDefinition: ServiceDefinition<[], [IPropertiesService, ISelectionService]> = {
     friendlyName: "Mesh Properties",
     consumes: [PropertiesServiceIdentity, SelectionServiceIdentity],
     factory: (propertiesService, selectionService) => {
+        const gaussianDebugController = new GaussianSplattingDebugController();
         const nodeContentRegistration = propertiesService.addSectionContent({
             key: "Node Properties",
             predicate: (entity: unknown) => entity instanceof Node,
@@ -97,13 +97,14 @@ export const NodePropertiesServiceDefinition: ServiceDefinition<[], [IProperties
             content: [
                 {
                     section: "Gaussian Splatting",
-                    component: ({ context }) => <GaussianSplattingDisplayProperties mesh={context} />,
+                    component: ({ context }) => <GaussianSplattingDisplayProperties mesh={context} debugController={gaussianDebugController} />,
                 },
             ],
         });
 
         return {
             dispose: () => {
+                gaussianDebugController.dispose();
                 nodeContentRegistration.dispose();
                 abstractMeshContentRegistration.dispose();
                 meshContentRegistration.dispose();

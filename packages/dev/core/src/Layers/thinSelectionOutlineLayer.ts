@@ -1,23 +1,24 @@
-import { VertexBuffer } from "../Buffers/buffer";
-import { Camera } from "../Cameras/camera";
+import { VertexBuffer } from "../Buffers/buffer.pure";
+import { Camera } from "../Cameras/camera.pure";
+import { RegisterAbstractEngineStates } from "../Engines/AbstractEngine/abstractEngine.states.pure";
+import { RegisterAbstractEngineStencil } from "../Engines/AbstractEngine/abstractEngine.stencil.pure";
 import { Constants } from "../Engines/constants";
-import type { ThinEngine } from "../Engines/thinEngine";
+import { type ThinEngine } from "../Engines/thinEngine";
 import { AddClipPlaneUniforms, BindClipPlane, PrepareStringDefinesForClipPlanes } from "../Materials/clipPlaneMaterialHelper";
-import type { Effect, IEffectCreationOptions } from "../Materials/effect";
+import { type Effect, type IEffectCreationOptions } from "../Materials/effect";
 import { EffectFallbacks } from "../Materials/effectFallbacks";
 import { Material } from "../Materials/material";
 import { BindBonesParameters, BindMorphTargetParameters, PrepareDefinesAndAttributesForMorphTargets, PushAttributesForInstances } from "../Materials/materialHelper.functions";
 import { ShaderLanguage } from "../Materials/shaderLanguage";
-import type { BaseTexture } from "../Materials/Textures/baseTexture";
-import { Color3, Color4 } from "../Maths/math.color";
-import type { AbstractMesh } from "../Meshes/abstractMesh";
-import type { InstancedMesh } from "../Meshes/instancedMesh";
-import type { Mesh } from "../Meshes/mesh";
-import type { SubMesh } from "../Meshes/subMesh";
-import type { Scene } from "../scene";
-import type { Nullable } from "../types";
-import type { IThinEffectLayerOptions } from "./thinEffectLayer";
-import { ThinEffectLayer } from "./thinEffectLayer";
+import { type BaseTexture } from "../Materials/Textures/baseTexture";
+import { Color3, Color4 } from "../Maths/math.color.pure";
+import { type AbstractMesh } from "../Meshes/abstractMesh";
+import { type InstancedMesh } from "../Meshes/instancedMesh";
+import { type Mesh } from "../Meshes/mesh";
+import { type SubMesh } from "../Meshes/subMesh";
+import { type Scene } from "../scene";
+import { type Nullable } from "../types";
+import { type IThinEffectLayerOptions, ThinEffectLayer } from "./thinEffectLayer";
 
 /**
  * Selection outline layer options. This helps customizing the behaviour
@@ -40,6 +41,11 @@ export interface IThinSelectionOutlineLayerOptions extends IThinEffectLayerOptio
      * @see {@link Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL}
      */
     outlineMethod?: number;
+
+    /**
+     * Whether to use depth when drawing selection outlines. Disable this to avoid depth renderer usage and draw selected outlines without depth clipping.
+     */
+    useDepthOcclusion?: boolean;
 }
 
 /**
@@ -68,14 +74,48 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     public outlineThickness: number = 2.0;
 
     /**
-     * The strength of the occlusion effect (default: 0.8)
-     */
-    public occlusionStrength: number = 0.8;
-
-    /**
      * The occlusion threshold (default: 0.0001)
      */
     public occlusionThreshold: number = 0.0001;
+
+    private _occlusionStrength = 0.8;
+    private _useDepthOcclusion = true;
+
+    /**
+     * The strength of the occlusion effect (default: 0.8)
+     */
+    public get occlusionStrength(): number {
+        return this._occlusionStrength;
+    }
+
+    public set occlusionStrength(value: number) {
+        const wasUsingComposeDepthOcclusion = this._shouldUseComposeDepthOcclusion;
+        this._occlusionStrength = value;
+        if (wasUsingComposeDepthOcclusion !== this._shouldUseComposeDepthOcclusion) {
+            this._disposeMergeEffects();
+        }
+    }
+
+    /**
+     * Whether to use depth when drawing selection outlines.
+     * Disable this to avoid depth renderer usage; selected outlines will not be clipped by scene or selected geometry.
+     */
+    public get useDepthOcclusion(): boolean {
+        return this._useDepthOcclusion;
+    }
+
+    public set useDepthOcclusion(value: boolean) {
+        const wasUsingComposeDepthOcclusion = this._shouldUseComposeDepthOcclusion;
+        this._useDepthOcclusion = value;
+        this._options.useDepthOcclusion = value;
+        if (wasUsingComposeDepthOcclusion !== this._shouldUseComposeDepthOcclusion) {
+            this._disposeMergeEffects();
+        }
+    }
+
+    private get _shouldUseComposeDepthOcclusion(): boolean {
+        return this._useDepthOcclusion && this._occlusionStrength > 0;
+    }
 
     /**
      * The width of the source texture
@@ -94,6 +134,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     public readonly _meshUniqueIdToSelectionId: number[] = [];
     /** @internal */
     public _selection: Nullable<AbstractMesh[]> = [];
+    private _instancedBufferSources: Set<Mesh> = new Set();
     private _nextSelectionId = 1;
 
     /**
@@ -105,6 +146,9 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
      */
     public constructor(name: string, scene?: Scene, options?: Partial<IThinSelectionOutlineLayerOptions>, dontCheckIfReady = false) {
         super(name, scene, options !== undefined ? !!options.forceGLSL : false);
+
+        RegisterAbstractEngineStates();
+        RegisterAbstractEngineStencil();
 
         // Adapt options
         this._options = {
@@ -118,8 +162,10 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             mainTextureFormat: Constants.TEXTUREFORMAT_RG,
             storeCameraSpaceZ: false,
             outlineMethod: Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL,
+            useDepthOcclusion: true,
             ...options,
         };
+        this._useDepthOcclusion = this._options.useDepthOcclusion;
 
         // Fall back to a supported mask texture type if the device doesn't support rendering to float framebuffers
         // or linear filtering of float textures (e.g. OES_texture_float_linear missing on some iOS versions)
@@ -193,17 +239,21 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
         const color = false;
 
         // Alpha test
-        if (material.needAlphaTestingForMesh(mesh)) {
-            defines.push("#define ALPHATEST");
-            if (mesh.isVerticesDataPresent(VertexBuffer.UVKind)) {
+        const alphaTestTexture = material.needAlphaTestingForMesh(mesh) ? material.getAlphaTestTexture() : null;
+        if (alphaTestTexture) {
+            const hasUV1 = mesh.isVerticesDataPresent(VertexBuffer.UVKind);
+            const hasUV2 = mesh.isVerticesDataPresent(VertexBuffer.UV2Kind);
+            if (hasUV2 && (alphaTestTexture.coordinatesIndex === 1 || !hasUV1)) {
+                attribs.push(VertexBuffer.UV2Kind);
+                defines.push("#define UV2");
+                uv2 = true;
+            } else if (hasUV1) {
                 attribs.push(VertexBuffer.UVKind);
                 defines.push("#define UV1");
                 uv1 = true;
             }
-            if (mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)) {
-                attribs.push(VertexBuffer.UV2Kind);
-                defines.push("#define UV2");
-                uv2 = true;
+            if (uv1 || uv2) {
+                defines.push("#define ALPHATEST");
             }
         }
 
@@ -289,7 +339,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 "view",
                 "morphTargetInfluences",
                 "morphTargetCount",
-                "boneTextureWidth",
+                "boneTextureInfo",
                 "diffuseMatrix",
                 "morphTargetTextureInfo",
                 "morphTargetTextureIndices",
@@ -303,7 +353,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
             AddClipPlaneUniforms(uniforms);
 
-            drawWrapper.setEffect(
+            drawWrapper._takeEffect(
                 this._engine.createEffect(
                     "selection",
                     <IEffectCreationOptions>{
@@ -366,6 +416,9 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     /** @internal */
     public override _createMergeEffect(): Effect {
         const defines: string[] = [];
+        const uniformsNames = ["screenSize", "outlineColor", "outlineThickness"];
+        const samplers = ["maskSampler"];
+
         switch (this._options.outlineMethod) {
             case Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL:
                 defines.push("#define OUTLINELAYER_SAMPLING_TRIDIRECTIONAL");
@@ -374,6 +427,13 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 defines.push("#define OUTLINELAYER_SAMPLING_OCTADIRECTIONAL");
                 break;
         }
+
+        if (this._shouldUseComposeDepthOcclusion) {
+            defines.push("#define OUTLINELAYER_DEPTH_OCCLUSION");
+            uniformsNames.push("occlusionStrength", "occlusionThreshold");
+            samplers.push("depthSampler");
+        }
+
         const join = defines.join("\n");
 
         return this._engine.createEffect(
@@ -385,8 +445,8 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             },
             <IEffectCreationOptions>{
                 attributes: [VertexBuffer.PositionKind],
-                uniformsNames: ["screenSize", "outlineColor", "outlineThickness", "occlusionStrength", "occlusionThreshold"],
-                samplers: ["maskSampler", "depthSampler"],
+                uniformsNames,
+                samplers,
                 defines: join,
                 fallbacks: null,
                 onCompiled: null,
@@ -449,8 +509,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             return;
         }
 
-        // Do not block in blend mode.
-        if (!this._canRenderMesh(renderingMesh, material)) {
+        if (!this._canRenderMesh(renderingMesh, material) || !this._shouldRenderMesh(renderingMesh)) {
             return;
         }
 
@@ -470,12 +529,19 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             return;
         }
 
-        // Early Exit per mesh
-        if (!this._shouldRenderMesh(renderingMesh)) {
-            return;
-        }
+        const hardwareInstancedRendering =
+            batch.hardwareInstancedRendering[subMesh._id] ||
+            renderingMesh.hasThinInstances ||
+            (!!renderingMesh._userInstancedBuffersStorage &&
+                ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName in renderingMesh._userInstancedBuffersStorage.vertexBuffers);
 
-        const hardwareInstancedRendering = batch.hardwareInstancedRendering[subMesh._id] || renderingMesh.hasThinInstances || !!renderingMesh._userInstancedBuffersStorage;
+        // When LOD transitions cause a different mesh to render with hardware instancing,
+        // the LOD mesh's own instanceSelectionId must reflect the source mesh's value so
+        // the "self" draw (representing the source mesh) gets the correct selection ID.
+        if (hardwareInstancedRendering && renderingMesh._masterMesh && renderingMesh.instancedBuffers) {
+            renderingMesh.instancedBuffers[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] =
+                renderingMesh._masterMesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] ?? null;
+        }
 
         this._setEmissiveTextureAndColor(renderingMesh, subMesh, material);
 
@@ -567,16 +633,45 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 BindClipPlane(effect, material, scene);
 
                 // Selection ID
-                const selectionId = this._meshUniqueIdToSelectionId[renderingMesh.uniqueId];
+                let selectionId = this._meshUniqueIdToSelectionId[renderingMesh.uniqueId];
+                // When using LOD, the rendering mesh is the LOD mesh, not the source mesh.
+                // Look up the selection ID from the master (source) mesh.
+                if (selectionId === undefined && renderingMesh._masterMesh) {
+                    selectionId = this._meshUniqueIdToSelectionId[renderingMesh._masterMesh.uniqueId];
+                    if (selectionId === undefined) {
+                        // Prefer the ownerMesh (submesh owner) which is the actual instance
+                        // being rendered during LOD, then fall back to the master (source) mesh.
+                        selectionId =
+                            ownerMesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] ??
+                            renderingMesh._masterMesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName];
+                    }
+                }
                 if (!renderingMesh.hasInstances && !renderingMesh.hasThinInstances && !renderingMesh.isAnInstance && selectionId !== undefined) {
                     effect.setFloat("selectionId", selectionId);
                 }
             }
 
-            // Draw
-            renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, world) =>
-                effect.setMatrix("world", world)
-            );
+            if (!this._useDepthOcclusion) {
+                const previousDepthBuffer = engine.getDepthBuffer();
+                const previousDepthWrite = engine.getDepthWrite();
+                engine.setDepthBuffer(false);
+                engine.setDepthWrite(false);
+
+                try {
+                    // Draw
+                    renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, world) =>
+                        effect.setMatrix("world", world)
+                    );
+                } finally {
+                    engine.setDepthBuffer(previousDepthBuffer);
+                    engine.setDepthWrite(previousDepthWrite);
+                }
+            } else {
+                // Draw
+                renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, world) =>
+                    effect.setMatrix("world", world)
+                );
+            }
         } else {
             // Need to reset refresh rate of the main map
             this._objectRenderer.resetRefreshCounter();
@@ -592,8 +687,10 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
         effect.setFloat2("screenSize", this.textureWidth, this.textureHeight);
         effect.setColor3("outlineColor", this.outlineColor);
         effect.setFloat("outlineThickness", this.outlineThickness);
-        effect.setFloat("occlusionStrength", this.occlusionStrength);
-        effect.setFloat("occlusionThreshold", this.occlusionThreshold);
+        if (this._shouldUseComposeDepthOcclusion) {
+            effect.setFloat("occlusionStrength", this.occlusionStrength);
+            effect.setFloat("occlusionThreshold", this.occlusionThreshold);
+        }
 
         // Cache
         const engine = this._engine;
@@ -623,7 +720,9 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
     /** @internal */
     public override _shouldRenderMesh(mesh: Mesh): boolean {
-        return this.hasMesh(mesh);
+        // Use the base class check (renderingGroupId) rather than this.hasMesh,
+        // because LOD meshes won't be in _selection but still need to render.
+        return super.hasMesh(mesh);
     }
 
     /** @internal */
@@ -639,8 +738,10 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
      * @returns true if the mesh will be used
      */
     public override hasMesh(mesh: AbstractMesh): boolean {
-        // we control selection as RTT render list
-        return super.hasMesh(mesh);
+        if (!super.hasMesh(mesh) || !this._selection) {
+            return false;
+        }
+        return this._selection.indexOf(mesh) !== -1;
     }
 
     /** @internal */
@@ -657,49 +758,78 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
         }
 
         for (let index = 0; index < this._selection.length; ++index) {
-            const mesh = this._selection[index] as Mesh;
-            if (mesh._userInstancedBuffersStorage) {
-                const kind = ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName;
-
-                // Dispose per-pass VBOs for this layer's own render passes only (WebGPU)
-                if (mesh._userInstancedBuffersStorage.renderPasses) {
-                    for (const passId of this._objectRenderer.renderPassIds) {
-                        const passVBOs = mesh._userInstancedBuffersStorage.renderPasses[passId];
-                        if (passVBOs?.[kind]) {
-                            passVBOs[kind]!.dispose();
-                            delete passVBOs[kind];
-                        }
-                    }
-                }
-
-                mesh._userInstancedBuffersStorage.vertexBuffers[kind]?.dispose();
-
-                const vao = mesh._userInstancedBuffersStorage.vertexArrayObjects?.[kind];
-                if (vao) {
-                    // invalidate VAO is very important to keep sync between VAO and vertex buffers
-                    (this._engine as ThinEngine).releaseVertexArrayObject(vao);
-                    delete mesh._userInstancedBuffersStorage.vertexArrayObjects![kind];
-                }
-
-                delete mesh._userInstancedBuffersStorage.data[kind];
-                delete mesh._userInstancedBuffersStorage.vertexBuffers[kind];
-                delete mesh._userInstancedBuffersStorage.strides[kind];
-                delete mesh._userInstancedBuffersStorage.sizes[kind];
-
-                if (Object.keys(mesh._userInstancedBuffersStorage.vertexBuffers).length === 0) {
-                    mesh._userInstancedBuffersStorage = undefined!;
-                }
-            }
-            if (mesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] !== undefined) {
-                delete mesh.instancedBuffers[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName];
-            }
+            this._cleanUpInstanceSelectionId(this._selection[index] as Mesh);
         }
+
+        // addSelection registers instanceSelectionId on the source mesh
+        // (via sourceMesh.registerInstancedBuffer), but _selection contains
+        // the instance, not the source. Clean up source meshes separately.
+        this._instancedBufferSources.forEach((sourceMesh) => this._cleanUpInstanceSelectionId(sourceMesh));
+        this._instancedBufferSources.clear();
+
         this._selection.length = 0;
         this._meshUniqueIdToSelectionId.length = 0;
 
         this._nextSelectionId = 1;
 
         this._shouldRender = false;
+    }
+
+    /**
+     * Remove instanceSelectionId instanced buffer registration from a mesh,
+     * including GPU resources (per-pass VBOs, vertex buffers, VAOs).
+     * @param mesh - The mesh to clean up
+     */
+    private _cleanUpInstanceSelectionId(mesh: Mesh): void {
+        if (mesh._userInstancedBuffersStorage) {
+            const kind = ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName;
+
+            // Dispose per-pass VBOs for ALL render passes (WebGPU).
+            // _processInstancedBuffers creates per-pass VBOs for every render pass
+            // that renders this mesh (main scene, depth renderer, etc.), not just
+            // this layer's own passes. We must clean them all up to avoid using
+            // a destroyed GPU buffer on the next submit.
+            if (mesh._userInstancedBuffersStorage.renderPasses) {
+                for (const passId in mesh._userInstancedBuffersStorage.renderPasses) {
+                    const renderPassId = Number(passId);
+                    const passVBOs = mesh._userInstancedBuffersStorage.renderPasses[renderPassId];
+                    if (passVBOs?.[kind]) {
+                        passVBOs[kind]!.dispose();
+                        delete passVBOs[kind];
+                    }
+                }
+            }
+
+            mesh._userInstancedBuffersStorage.vertexBuffers[kind]?.dispose();
+
+            const vao = mesh._userInstancedBuffersStorage.vertexArrayObjects?.[kind];
+            if (vao) {
+                // invalidate VAO is very important to keep sync between VAO and vertex buffers
+                (this._engine as ThinEngine).releaseVertexArrayObject(vao);
+                delete mesh._userInstancedBuffersStorage.vertexArrayObjects![kind];
+            }
+
+            delete mesh._userInstancedBuffersStorage.data[kind];
+            delete mesh._userInstancedBuffersStorage.vertexBuffers[kind];
+            delete mesh._userInstancedBuffersStorage.strides[kind];
+            delete mesh._userInstancedBuffersStorage.sizes[kind];
+
+            if (Object.keys(mesh._userInstancedBuffersStorage.vertexBuffers).length === 0) {
+                mesh._userInstancedBuffersStorage = undefined!;
+            }
+        }
+        if (mesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] !== undefined) {
+            delete mesh.instancedBuffers[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName];
+        }
+
+        // In WebGPU non-compat mode, cached render bundles (fastBundle) bake
+        // vertex-buffer GPU handles at record time. Because the new VBO has
+        // the same format (and thus the same hashCode), the pipeline cache
+        // won't detect the change and would replay the stale bundle.
+        // Resetting the draw cache forces new bundles to be recorded.
+        if (this._engine.isWebGPU && !this._engine.compatibilityMode) {
+            mesh.resetDrawCache();
+        }
     }
 
     /**
@@ -731,8 +861,23 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 if (sourceMesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] === undefined) {
                     sourceMesh.registerInstancedBuffer(ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName, 1);
                 }
+                this._instancedBufferSources.add(sourceMesh);
 
                 mesh.instancedBuffers[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] = nextId;
+
+                // Also register instanceSelectionId on LOD meshes so hardware instancing
+                // works during LOD transitions (LOD meshes replace the source mesh as the
+                // renderingMesh, and _processInstancedBuffers only processes kinds that
+                // are registered on the rendering mesh).
+                const lodLevels = sourceMesh.getLODLevels();
+                for (const level of lodLevels) {
+                    if (level.mesh) {
+                        if (level.mesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] === undefined) {
+                            level.mesh.registerInstancedBuffer(ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName, 1);
+                        }
+                        this._instancedBufferSources.add(level.mesh);
+                    }
+                }
             } else if (mesh.hasThinInstances) {
                 const thinInstanceCount = (mesh as Mesh).thinInstanceCount;
                 const selectionIdData = new Float32Array(thinInstanceCount);
@@ -769,6 +914,15 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 mesh.removeVerticesData(ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName);
             } else if (mesh.hasThinInstances) {
                 (mesh as Mesh).thinInstanceSetBuffer(ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName, null);
+            }
+
+            if (mesh.isAnInstance) {
+                const sourceMesh = (mesh as unknown as InstancedMesh).sourceMesh;
+                // Only remove the source from tracking if no other selected
+                // instance shares it, to avoid leaking its GPU resources.
+                if (sourceMesh && !selection.some((m) => m !== mesh && m.isAnInstance && (m as unknown as InstancedMesh).sourceMesh === sourceMesh)) {
+                    this._instancedBufferSources.delete(sourceMesh);
+                }
             }
 
             if (selection.length === 0) {

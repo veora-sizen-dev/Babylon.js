@@ -1,27 +1,24 @@
-import type { IDisposable, Scene } from "../scene";
-import type { Nullable } from "../types";
-import type { Observer } from "../Misc/observable";
-import { Observable } from "../Misc/observable";
-import { Vector3, TmpVectors, Matrix } from "../Maths/math.vector";
+import { type IDisposable, type Scene } from "../scene";
+import { type Nullable } from "../types";
+import { type Observer, Observable } from "../Misc/observable";
+import { Vector3, TmpVectors, Matrix } from "../Maths/math.vector.pure";
 import { Sprite } from "./sprite";
-import { SpriteSceneComponent } from "./spriteSceneComponent";
-import type { InternalSpriteAugmentedScene } from "./spriteSceneComponent";
+import { RegisterSpriteSceneComponent, SpriteSceneComponent, type InternalSpriteAugmentedScene } from "./spriteSceneComponent.pure";
 import { PickingInfo } from "../Collisions/pickingInfo";
-import type { Camera } from "../Cameras/camera";
-import { Texture } from "../Materials/Textures/texture";
+import { type Camera } from "../Cameras/camera";
+import { Texture } from "../Materials/Textures/texture.pure";
 import { SceneComponentConstants } from "../sceneComponent";
 import { Logger } from "../Misc/logger";
-import { Tools } from "../Misc/tools";
+import { Tools } from "../Misc/tools.pure";
 import { WebRequest } from "../Misc/webRequest";
-import type { SpriteRendererOptions } from "./spriteRenderer";
-import { SpriteRenderer } from "./spriteRenderer";
-import type { ThinSprite } from "./thinSprite";
-import type { ISize } from "../Maths/math.size";
+import { type SpriteRendererOptions, SpriteRenderer } from "./spriteRenderer";
+import { type ThinSprite } from "./thinSprite";
+import { type ISize } from "../Maths/math.size";
 import { EngineStore } from "../Engines/engineStore";
 import { Constants } from "../Engines/constants";
 
-import type { Ray } from "../Culling/ray";
-import type { IAssetContainer } from "../IAssetContainer";
+import { type Ray } from "../Culling/ray";
+import { type IAssetContainer } from "../IAssetContainer";
 
 // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Reflect
 declare const Reflect: any;
@@ -105,6 +102,13 @@ export interface ISpriteManager extends IDisposable {
     multiIntersects(ray: Ray, camera: Camera, predicate?: (sprite: Sprite) => boolean): Nullable<PickingInfo[]>;
 
     /**
+     * Checks whether this manager can render its sprites in the current render pass.
+     * Optional for custom sprite manager implementations.
+     * @returns true when the manager is ready to render
+     */
+    isReady?(): boolean;
+
+    /**
      * Renders the list of sprites on screen.
      */
     render(): void;
@@ -116,6 +120,7 @@ export interface ISpriteManager extends IDisposable {
 
     /**
      * Serializes the sprite manager to a JSON object
+     * @param serializeTexture defines whether the texture must be serialized as well (false by default)
      */
     serialize(serializeTexture?: boolean): any;
 }
@@ -341,6 +346,9 @@ export class SpriteManager implements ISpriteManager {
         if (!scene) {
             scene = EngineStore.LastCreatedScene!;
         }
+        this.layerMask = scene.defaultRenderableLayerMask;
+
+        RegisterSpriteSceneComponent();
 
         if (!scene._getComponent(SceneComponentConstants.NAME_SPRITE)) {
             scene._addComponent(new SpriteSceneComponent(scene));
@@ -641,6 +649,22 @@ export class SpriteManager implements ISpriteManager {
         }
 
         return results;
+    }
+
+    /**
+     * Checks whether the sprite data, texture and current render-pass shader are ready.
+     * An empty sprite manager is ready without preparing rendering resources.
+     * @returns true when all required resources are ready
+     * @see https://playground.babylonjs.com/#PVK3RV#2
+     */
+    public isReady(): boolean {
+        if (this.sprites.length === 0) {
+            return true;
+        }
+        if (this._fromPacked && (!this._packedAndReady || !this._spriteMap || !this._cellData)) {
+            return false;
+        }
+        return this._spriteRenderer.isReady();
     }
 
     /**

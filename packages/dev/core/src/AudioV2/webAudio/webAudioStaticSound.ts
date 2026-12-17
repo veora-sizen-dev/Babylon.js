@@ -1,11 +1,15 @@
-import type { Nullable } from "../../types";
-import type { AbstractAudioNode } from "../abstractAudio/abstractAudioNode";
-import type { IStaticSoundCloneOptions, IStaticSoundOptions, IStaticSoundPlayOptions, IStaticSoundStopOptions, IStaticSoundStoredOptions } from "../abstractAudio/staticSound";
-import { StaticSound } from "../abstractAudio/staticSound";
-import type { IStaticSoundBufferCloneOptions, IStaticSoundBufferOptions } from "../abstractAudio/staticSoundBuffer";
-import { StaticSoundBuffer } from "../abstractAudio/staticSoundBuffer";
-import type { IStaticSoundInstanceOptions } from "../abstractAudio/staticSoundInstance";
-import { _StaticSoundInstance } from "../abstractAudio/staticSoundInstance";
+import { type Nullable } from "../../types";
+import { type AbstractAudioNode } from "../abstractAudio/abstractAudioNode";
+import {
+    type IStaticSoundCloneOptions,
+    type IStaticSoundOptions,
+    type IStaticSoundPlayOptions,
+    type IStaticSoundStopOptions,
+    type IStaticSoundStoredOptions,
+    StaticSound,
+} from "../abstractAudio/staticSound";
+import { type IStaticSoundBufferCloneOptions, type IStaticSoundBufferOptions, StaticSoundBuffer } from "../abstractAudio/staticSoundBuffer";
+import { type IStaticSoundInstanceOptions, _StaticSoundInstance } from "../abstractAudio/staticSoundInstance";
 import { _HasSpatialAudioOptions, type AbstractSpatialAudio } from "../abstractAudio/subProperties/abstractSpatialAudio";
 import { _StereoAudio } from "../abstractAudio/subProperties/stereoAudio";
 import { _CleanUrl, _FileExtensionRegex, _LoadArrayBufferFromUrlAsync } from "../audioUtils";
@@ -13,8 +17,8 @@ import { SoundState } from "../soundState";
 import { _WebAudioParameterComponent } from "./components/webAudioParameterComponent";
 import { _WebAudioBusAndSoundSubGraph } from "./subNodes/webAudioBusAndSoundSubGraph";
 import { _SpatialWebAudio } from "./subProperties/spatialWebAudio";
-import type { _WebAudioEngine } from "./webAudioEngine";
-import type { IWebAudioInNode, IWebAudioOutNode, IWebAudioSuperNode } from "./webAudioNode";
+import { type _WebAudioEngine } from "./webAudioEngine";
+import { type IWebAudioInNode, type IWebAudioOutNode, type IWebAudioSuperNode } from "./webAudioNode";
 
 type StaticSoundSourceType = ArrayBuffer | AudioBuffer | StaticSoundBuffer | string | string[];
 
@@ -341,10 +345,10 @@ class _WebAudioStaticSoundInstance extends _StaticSoundInstance implements IWebA
             this._state = SoundState.Stopped;
         }
 
-        if (this.state === SoundState.Paused) {
-            this._enginePauseTime = 0;
-        }
-
+        // Seeking sets an absolute position that is fully described by `startOffset`, so any playback time accumulated
+        // across previous pause/resume cycles must be cleared. Otherwise the stale value leaks into the `currentTime`
+        // getter and the next `pause()` calculation, offsetting them by the total paused duration.
+        this._enginePauseTime = 0;
         this._options.startOffset = value;
 
         if (restart) {
@@ -354,6 +358,33 @@ class _WebAudioStaticSoundInstance extends _StaticSoundInstance implements IWebA
 
     public get _outNode(): Nullable<AudioNode> {
         return this._volumeNode;
+    }
+
+    /** @internal */
+    public set loop(value: boolean) {
+        this._options.loop = value;
+
+        if (this._sourceNode) {
+            this._sourceNode.loop = value;
+        }
+    }
+
+    /** @internal */
+    public set loopStart(value: number) {
+        this._options.loopStart = value;
+
+        if (this._sourceNode) {
+            this._sourceNode.loopStart = value;
+        }
+    }
+
+    /** @internal */
+    public set loopEnd(value: number) {
+        this._options.loopEnd = value;
+
+        if (this._sourceNode) {
+            this._sourceNode.loopEnd = value;
+        }
     }
 
     /** @internal */
@@ -405,13 +436,41 @@ class _WebAudioStaticSoundInstance extends _StaticSoundInstance implements IWebA
         let startOffset = this._options.startOffset;
 
         if (this._state === SoundState.Paused) {
-            startOffset += this._enginePauseTime;
-            startOffset %= this._sound.buffer.duration;
+            const duration = this._sound.buffer.duration;
+            const elapsed = this._enginePauseTime;
+
+            if (this._options.loop) {
+                // Web Audio only loops over `[loopStart, loopEnd)` when they describe a valid sub-range; otherwise it
+                // loops over the whole buffer. Mirror that here (matching the `AudioBufferSourceNode` playback algorithm)
+                // to compute the correct resume position inside the loop region.
+                let loopStart = 0;
+                let loopEnd = duration;
+
+                if (this._options.loopStart >= 0 && this._options.loopEnd > 0 && this._options.loopStart < this._options.loopEnd) {
+                    loopStart = this._options.loopStart;
+                    loopEnd = Math.min(this._options.loopEnd, duration);
+                }
+
+                // Time spent before the playback position first reaches `loopEnd` and wraps back to `loopStart`.
+                const timeToLoopEnd = loopEnd - startOffset;
+
+                if (elapsed < timeToLoopEnd) {
+                    startOffset += elapsed;
+                } else {
+                    startOffset = loopStart + ((elapsed - timeToLoopEnd) % (loopEnd - loopStart));
+                }
+            } else {
+                startOffset += elapsed;
+                startOffset %= duration;
+            }
         }
 
         this._enginePlayTime = this.engine.currentTime + (options.waitTime ?? 0);
 
-        this._volumeNode.gain.value = options.volume ?? 1;
+        // Only override the volume when explicitly provided so resuming a paused instance keeps its current volume.
+        if (options.volume !== undefined) {
+            this._volumeNode.gain.value = options.volume;
+        }
 
         this._initSourceNode();
 
@@ -445,9 +504,9 @@ class _WebAudioStaticSoundInstance extends _StaticSoundInstance implements IWebA
     }
 
     /** @internal */
-    public resume(): void {
+    public resume(options: Partial<IStaticSoundPlayOptions> = {}): void {
         if (this._state === SoundState.Paused) {
-            this.play();
+            this.play(options);
         }
     }
 

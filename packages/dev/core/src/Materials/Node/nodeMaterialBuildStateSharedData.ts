@@ -1,9 +1,9 @@
-import type { NodeMaterialConnectionPoint } from "./nodeMaterialBlockConnectionPoint";
-import type { NodeMaterialBlock } from "./nodeMaterialBlock";
-import type { InputBlock } from "./Blocks/Input/inputBlock";
-import type { Scene } from "../../scene";
-import type { Immutable, Nullable } from "../../types";
-import type { NodeMaterial, NodeMaterialTextureBlocks } from "./nodeMaterial";
+import { type NodeMaterialConnectionPoint } from "./nodeMaterialBlockConnectionPoint";
+import { type NodeMaterialBlock } from "./nodeMaterialBlock";
+import { type InputBlock } from "./Blocks/Input/inputBlock";
+import { type Scene } from "../../scene";
+import { type Immutable, type Nullable } from "../../types";
+import { type NodeMaterial, type NodeMaterialTextureBlocks } from "./nodeMaterial";
 import { Logger } from "core/Misc/logger";
 
 /**
@@ -91,6 +91,11 @@ export class NodeMaterialBuildStateSharedData {
      * List of blocks that can block the isReady function for the material
      */
     public blockingBlocks: NodeMaterialBlock[] = [];
+
+    /**
+     * List of blocks that bind lights in light slots (see NodeMaterialBlock._getBoundLight)
+     */
+    public lightBlocks: NodeMaterialBlock[] = [];
 
     /**
      * Gets the list of animated inputs

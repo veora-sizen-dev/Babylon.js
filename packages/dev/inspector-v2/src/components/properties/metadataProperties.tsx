@@ -1,8 +1,7 @@
-import type { FunctionComponent } from "react";
+import { type FunctionComponent, useContext, useEffect, useMemo, useState } from "react";
 
 import { Body1, Button, makeStyles, tokens, Tooltip } from "@fluentui/react-components";
 import { ArrowUndoRegular, BracesDismiss16Regular, BracesRegular, SaveRegular } from "@fluentui/react-icons";
-import { useContext, useEffect, useMemo, useState } from "react";
 
 import { ButtonLine } from "shared-ui-components/fluent/hoc/buttonLine";
 import { ToolContext } from "shared-ui-components/fluent/hoc/fluentToolWrapper";
@@ -136,8 +135,12 @@ function SaveMetadata(entity: IMetadataContainer, metadata: string) {
     }
 }
 
+/**
+ * An inspected entity that can carry user-defined metadata.
+ */
 export interface IMetadataContainer {
-    metadata: unknown;
+    /** User-defined metadata associated with the inspected entity. */
+    metadata?: unknown;
 }
 
 const useStyles = makeStyles({

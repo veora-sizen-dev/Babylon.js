@@ -1,8 +1,8 @@
 import { BlockTools } from "../../blockTools";
-import type { IDisplayManager } from "shared-ui-components/nodeGraphSystem/interfaces/displayManager";
-import type { INodeData } from "shared-ui-components/nodeGraphSystem/interfaces/nodeData";
+import { type IDisplayManager } from "shared-ui-components/nodeGraphSystem/interfaces/displayManager";
+import { type INodeData } from "shared-ui-components/nodeGraphSystem/interfaces/nodeData";
 import * as styles from "./inputDisplayManager.module.scss";
-import type { NodeRenderGraphInputBlock } from "core/FrameGraph/Node/Blocks/inputBlock";
+import { type NodeRenderGraphInputBlock } from "core/FrameGraph/Node/Blocks/inputBlock";
 import { NodeRenderGraphBlockConnectionPointTypes } from "core/FrameGraph/Node/Types/nodeRenderGraphTypes";
 
 export class InputDisplayManager implements IDisplayManager {
@@ -46,7 +46,7 @@ export class InputDisplayManager implements IDisplayManager {
                 break;
         }
 
-        contentArea.innerHTML = value;
+        contentArea.textContent = value;
         contentArea.classList.add(styles["input-block"]);
     }
 }

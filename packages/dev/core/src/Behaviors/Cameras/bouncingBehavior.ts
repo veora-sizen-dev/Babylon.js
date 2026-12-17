@@ -1,13 +1,13 @@
-import type { Behavior } from "../../Behaviors/behavior";
-import type { Camera } from "../../Cameras/camera";
-import type { ArcRotateCamera } from "../../Cameras/arcRotateCamera";
+import { type Behavior } from "../../Behaviors/behavior";
+import { type Camera } from "../../Cameras/camera";
+import { type ArcRotateCamera } from "../../Cameras/arcRotateCamera";
 import { BackEase, EasingFunction } from "../../Animations/easing";
-import type { Nullable } from "../../types";
-import type { Observer } from "../../Misc/observable";
-import type { AbstractMesh } from "../../Meshes/abstractMesh";
-import type { TransformNode } from "../../Meshes/transformNode";
-import type { Animatable } from "../../Animations/animatable.core";
-import { Animation } from "../../Animations/animation";
+import { type Nullable } from "../../types";
+import { type Observer } from "../../Misc/observable";
+import { type AbstractMesh } from "../../Meshes/abstractMesh";
+import { type TransformNode } from "../../Meshes/transformNode";
+import { type Animatable } from "../../Animations/animatable.core";
+import { Animation } from "../../Animations/animation.pure";
 
 /**
  * Add a bouncing effect to an ArcRotateCamera when reaching a specified minimum and maximum radius
