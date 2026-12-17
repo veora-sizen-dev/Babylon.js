@@ -1163,6 +1163,8 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     protected _boundingInfo: Nullable<BoundingInfo> = null;
     protected _boundingInfoIsDirty = true;
     /** @internal */
+    public _hasCustomBoundingInfo = false;
+    /** @internal */
     public _renderId = 0;
 
     /**
@@ -1714,6 +1716,24 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 
     /**
+     * Gets this mesh's own bounding info without delegating to `_masterMesh`.
+     * Returns null when this mesh has no own bounding info.
+     * @internal
+     */
+    public _getOwnBoundingInfo(): Nullable<BoundingInfo> {
+        if (this._boundingInfoIsDirty) {
+            if (this._updateBoundingInfo !== AbstractMesh.prototype._updateBoundingInfo) {
+                this._boundingInfoIsDirty = false;
+                this._updateBoundingInfo();
+            } else if (this._boundingInfo) {
+                this._boundingInfoIsDirty = false;
+                this._boundingInfo.update(this.worldMatrixFromCache);
+            }
+        }
+        return this._boundingInfo;
+    }
+
+    /**
      * Returns the bounding info unnafected by instance data.
      * @returns the bounding info of the mesh unaffected by instance data.
      */
@@ -1728,6 +1748,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public setBoundingInfo(boundingInfo: BoundingInfo): AbstractMesh {
         this._boundingInfo = boundingInfo;
+        this._hasCustomBoundingInfo = true;
         return this;
     }
 
@@ -1747,6 +1768,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public buildBoundingInfo(minimum: DeepImmutable<Vector3>, maximum: DeepImmutable<Vector3>, worldMatrix?: DeepImmutable<Matrix>) {
         this._boundingInfo = new BoundingInfo(minimum, maximum, worldMatrix);
+        this._hasCustomBoundingInfo = true;
         return this._boundingInfo;
     }
 
@@ -1928,7 +1950,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     /**
      * @internal
      */
-    public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>): void {
+    public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>, isRawGeometry = false): void {
         if (data) {
             const extend = extractMinAndMax(data, 0, this.getTotalVertices(), bias);
             if (this._boundingInfo) {
@@ -1936,11 +1958,12 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             } else {
                 this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
             }
+            this._hasCustomBoundingInfo = false;
         }
 
         if (this.subMeshes) {
             for (let index = 0; index < this.subMeshes.length; index++) {
-                this.subMeshes[index].refreshBoundingInfo(data);
+                this.subMeshes[index]._refreshBoundingInfo(data, isRawGeometry);
             }
         }
 
