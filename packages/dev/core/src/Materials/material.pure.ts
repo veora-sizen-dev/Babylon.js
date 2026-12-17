@@ -1954,6 +1954,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         // the references of this compilation until it is done, given to the material then: the material keeps its last effects only
         let compilationDrawWrapper: Nullable<DrawWrapper> = null;
 
+        // One temporary submesh for the whole operation: its draw wrapper requests the effect once, so the callbacks of the material
+        // are not requested again by every poll (see IEffectCreationOptions.requester)
+        let tempSubMesh: SubMesh | undefined;
+
         const checkReady = () => {
             if (!this._scene || !this._scene.getEngine()) {
                 return;
@@ -1969,9 +1973,13 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                 let allDone = true,
                     lastError = null;
                 if (mesh.subMeshes) {
-                    const tempSubMesh = new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
+                    tempSubMesh ??= new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
                     if (tempSubMesh.materialDefines) {
                         tempSubMesh.materialDefines._renderId = -1;
+                        // The temporary submesh is not in mesh.subMeshes, so markAsDirty never reaches its defines.
+                        // Refresh the define state so that property changes between polls (like diffuseTexture) are
+                        // picked up without losing the stable requester.
+                        tempSubMesh.materialDefines.markAllAsDirty();
                     }
                     const isReady = this.isReadyForSubMesh(mesh, tempSubMesh, localOptions.useInstances);
                     const effect = tempSubMesh.effect;
@@ -2334,6 +2342,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         }
 
         this._uniformBuffer.dispose();
+
+        // The material no longer waits for an effect it got from the engine cache while it was compiling (the draw wrappers of the
+        // submeshes, and a draw wrapper a renderer lends the material, cancel their request when they are disposed, see DrawWrapper.dispose)
+        this._ownDrawWrapper._pendingEffect = null;
 
         // The material releases the effects its draw wrapper took (like ShaderMaterial.isReady without a sub mesh, or forceCompilation),
         // and its current effect when it keeps its effect itself (the sub meshes release theirs)
